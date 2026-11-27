@@ -10,7 +10,7 @@ constexpr int32_t alignmentN = 63, alignmentK = 127;
 
 static inline std::pair<int32_t, int32_t> gram_algorithm(char& alg, int32_t K, int32_t u, int32_t Complex, int32_t segmentK, double batch_penalty) {
   constexpr int32_t limbs_u_list[12]{ 7, 14, 22, 30, 38, 46, 54, 62, 70, 78, 86, 94 };
-  u = std::max(0, u); K = (std::max(1, K) + alignmentK) & (~alignmentK); segmentK = 0 < segmentK ? std::min(K, segmentK) : K;
+  u = std::max(0, u); K = (std::max(1, K) + alignmentK) & (~alignmentK); segmentK = alignmentK < segmentK ? std::min(segmentK, K) : K;
   int32_t crt_bits = (u + u + 1) + int32_t(std::ceil(std::log2(double(segmentK))));
   if (Complex && (alg == 'C' || alg == 'c')) {
     if (crt_bits <= U8CRT2M::range[24]) {
