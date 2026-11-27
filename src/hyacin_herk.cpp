@@ -10,17 +10,17 @@ constexpr int32_t alignmentN = 63, alignmentK = 127;
 
 static inline std::pair<int32_t, int32_t> gram_algorithm(char& alg, int32_t K, int32_t u, int32_t Complex, int32_t segmentK, double batch_penalty) {
   constexpr int32_t limbs_u_list[12]{ 7, 14, 22, 30, 38, 46, 54, 62, 70, 78, 86, 94 };
-
-  u = std::max(0, u); K = std::max(1, K); int32_t crt_bits = (u + u + 1) + int32_t(std::ceil(std::log2(double(0 < segmentK ? std::min(K, segmentK) : K))));
+  u = std::max(0, u); K = (std::max(1, K) + alignmentK) & (~alignmentK); segmentK = 0 < segmentK ? std::min(K, segmentK) : K;
+  int32_t crt_bits = (u + u + 1) + int32_t(std::ceil(std::log2(double(segmentK))));
   if (Complex && (alg == 'C' || alg == 'c')) {
     if (crt_bits <= U8CRT2M::range[24]) {
       int32_t orderA_crt = 1 + int32_t(std::distance(&U8CRT2M::range[0], std::lower_bound(&U8CRT2M::range[0], &U8CRT2M::range[25], crt_bits)));
-      alg = 'C'; return std::make_pair(orderA_crt, std::min((K + alignmentK) & (~alignmentK), segmentK << (U8CRT2M::range[orderA_crt - 1] - crt_bits)));
+      alg = 'C'; return std::make_pair(orderA_crt, std::min(K, segmentK << (U8CRT2M::range[orderA_crt - 1] - crt_bits)));
     } else { alg = 'C'; return std::make_pair(0, 0); }
   } else if (!Complex && (alg == 'C' || alg == 'c')) {
     if (crt_bits <= U8CRT::range[23]) {
       int32_t orderA_crt = 1 + int32_t(std::distance(&U8CRT::range[0], std::lower_bound(&U8CRT::range[0], &U8CRT::range[24], crt_bits)));
-      alg = 'C'; return std::make_pair(orderA_crt, std::min((K + alignmentK) & (~alignmentK), segmentK << (U8CRT::range[orderA_crt - 1] - crt_bits)));
+      alg = 'C'; return std::make_pair(orderA_crt, std::min(K, segmentK << (U8CRT::range[orderA_crt - 1] - crt_bits)));
     } else { alg = 'C'; return std::make_pair(0, 0); }
   } else {
     int32_t orderA_limbs = 1 + std::distance(&limbs_u_list[0], std::lower_bound(&limbs_u_list[0], &limbs_u_list[12], u));
@@ -30,12 +30,12 @@ static inline std::pair<int32_t, int32_t> gram_algorithm(char& alg, int32_t K, i
         int32_t orderA_crt = 1 + int32_t(std::distance(&U8CRT2M::range[0], std::lower_bound(&U8CRT2M::range[0], &U8CRT2M::range[25], crt_bits)));
         double cost_crt = batch_penalty * (double(orderA_crt) + double(std::max(0, orderA_crt - U8CRT2M::len_2m_moduli)) * 0.5);
         if (cost_crt < cost_limbs)
-        { alg = 'C'; return std::make_pair(orderA_crt, std::min((K + alignmentK) & (~alignmentK), segmentK << (U8CRT2M::range[orderA_crt - 1] - crt_bits))); }
+        { alg = 'C'; return std::make_pair(orderA_crt, std::min(K, segmentK << (U8CRT2M::range[orderA_crt - 1] - crt_bits))); }
       } else if (!Complex && crt_bits <= U8CRT::range[23]) {
         int32_t orderA_crt = 1 + int32_t(std::distance(&U8CRT::range[0], std::lower_bound(&U8CRT::range[0], &U8CRT::range[24], crt_bits)));
         double cost_crt = batch_penalty * double(orderA_crt) * 0.5;
         if (cost_crt < cost_limbs)
-        { alg = 'C'; return std::make_pair(orderA_crt, std::min((K + alignmentK) & (~alignmentK), segmentK << (U8CRT::range[orderA_crt - 1] - crt_bits))); }
+        { alg = 'C'; return std::make_pair(orderA_crt, std::min(K, segmentK << (U8CRT::range[orderA_crt - 1] - crt_bits))); }
       }
     }
     alg = 'L'; return std::make_pair(orderA_limbs, limbs_u_list[orderA_limbs - 1]);
@@ -59,7 +59,7 @@ extern "C" void hyacinXherkBatchInit(const hyacinHandle_t* handle, double eps, u
 }
 
 template <char mode> static inline void gemm_accum_cross(cudaStream_t stream, cublasHandle_t handle, int32_t M, int32_t N, int32_t K, int32_t sft, int32_t orderA, const int8_t* AT, const int8_t* A, int32_t beta, int32_t orderC, uint64_t* C, int32_t* W) {
-  constexpr int32_t iter_k = 130816, iter_h = 65536;
+  constexpr int32_t iter_k = 131071 - alignmentK, iter_h = 65536;
   const int32_t zero = 0, one = 1, gemmN = (N * orderA + alignmentN) & (~alignmentN);
   if (K <= iter_k) {
     CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, M, gemmN, K, &one, AT, CUDA_R_8I, K, A, CUDA_R_8I, K, &zero, W, CUDA_R_32I, M, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
@@ -92,27 +92,27 @@ template <char mode> static inline void gemm_accum_cross(cudaStream_t stream, cu
   }
 }
 
-template <char upperMode, int32_t panels> static inline void IgemmStridedBatched(cublasHandle_t handle, int32_t N, int32_t K, const int8_t* A, int64_t strideA, int32_t* C, int32_t ldc, int64_t strideC, int32_t nbatches) {
+template <char upperMode, int32_t panels> static inline void IgemmStridedBatched(cublasHandle_t handle, int32_t N, int32_t K, const int8_t* A, int32_t lda, int64_t strideA, int32_t* C, int32_t ldc, int64_t strideC, int32_t nbatches) {
   constexpr int32_t StridedSyrkIncrementN = 512; const int32_t one = 1, zero = 0;
   if constexpr(upperMode == 'U') {
-    int32_t iterN = N & (StridedSyrkIncrementN - 1); strideA = int64_t(panels) * strideA;
+    int32_t iterN = N & (StridedSyrkIncrementN - 1); strideA *= int64_t(panels);
     if (iterN) { CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, iterN, iterN, K,
-      &one, A, CUDA_R_8I, K, strideA, A, CUDA_R_8I, K, strideA, &zero, C, CUDA_R_32I, ldc, strideC, nbatches, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT)); }
+      &one, A, CUDA_R_8I, lda, strideA, A, CUDA_R_8I, lda, strideA, &zero, C, CUDA_R_32I, ldc, strideC, nbatches, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT)); }
     while(iterN < N) {
       const int8_t* A_iter = &A[int64_t(iterN) * int64_t(K)]; int32_t* C_iter = &C[int64_t(iterN) * int64_t(ldc)]; iterN += StridedSyrkIncrementN;
       CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, iterN, StridedSyrkIncrementN, K,
-        &one, A, CUDA_R_8I, K, strideA, A_iter, CUDA_R_8I, K, strideA, &zero, C_iter, CUDA_R_32I, ldc, strideC, nbatches, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
+        &one, A, CUDA_R_8I, lda, strideA, A_iter, CUDA_R_8I, lda, strideA, &zero, C_iter, CUDA_R_32I, ldc, strideC, nbatches, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
   }} else {
-    const int8_t* AN; if constexpr(upperMode == 'U') { AN = A; } else { AN = &A[strideA]; } strideA = int64_t(panels) * strideA;
-    CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, N, K, &one, A, CUDA_R_8I, K, strideA, AN, CUDA_R_8I, K, strideA, &zero, C, CUDA_R_32I, ldc, strideC, nbatches, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
+    const int8_t* AN; if constexpr(upperMode == 'U') { AN = A; } else { AN = &A[strideA]; } strideA *= int64_t(panels);
+    CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, N, K, &one, A, CUDA_R_8I, lda, strideA, AN, CUDA_R_8I, lda, strideA, &zero, C, CUDA_R_32I, ldc, strideC, nbatches, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
   }
 }
 
 static inline void gemm_accum_diag(cudaStream_t stream, cublasHandle_t handle, int32_t M, int32_t N, int32_t K, int32_t orderA, const int8_t* A, int32_t beta, int32_t orderC, uint64_t* C, int32_t* W) {
-  constexpr int32_t iter_k = 130816, iter_h = 65536;
+  constexpr int32_t iter_k = 131071 - alignmentK, iter_h = 65536;
   int64_t strideA = int64_t(N) * int64_t(K), strideW = int64_t(M) * int64_t(M);
   if (K <= iter_k) {
-    IgemmStridedBatched<'U', 1>(handle, M, K, A, strideA, W, M, strideW, orderA);
+    IgemmStridedBatched<'U', 1>(handle, M, K, A, K, strideA, W, M, strideW, orderA);
     internal::int8::accumulate_limbs_diag(stream, beta, N, orderA, W, M, strideW, orderC, C);
   } else {
     int32_t rem_k = K % iter_k; rem_k = rem_k < iter_h ? (rem_k + iter_k) : rem_k;
@@ -120,18 +120,18 @@ static inline void gemm_accum_diag(cudaStream_t stream, cublasHandle_t handle, i
 
     for (int32_t k = 0; k < range_k; k += iter_k) {
       const int8_t* A_k = &A[k];
-      IgemmStridedBatched<'U', 1>(handle, M, iter_k, A_k, strideA, W, M, strideW, orderA);
+      IgemmStridedBatched<'U', 1>(handle, M, iter_k, A_k, K, strideA, W, M, strideW, orderA);
       internal::int8::accumulate_limbs_diag(stream, k == 0 ? beta : 1, N, orderA, W, M, strideW, orderC, C);
     }
 
     const int8_t* A_k = &A[range_k];
     if (rem_k <= iter_k) {
-      IgemmStridedBatched<'U', 1>(handle, M, rem_k, A_k, strideA, W, M, strideW, orderA);
+      IgemmStridedBatched<'U', 1>(handle, M, rem_k, A_k, K, strideA, W, M, strideW, orderA);
       internal::int8::accumulate_limbs_diag(stream, range_k == 0 ? beta : 1, N, orderA, W, M, strideW, orderC, C);
     } else {
-      IgemmStridedBatched<'U', 1>(handle, M, iter_h, A_k, strideA, W, M, strideW, orderA);
+      IgemmStridedBatched<'U', 1>(handle, M, iter_h, A_k, K, strideA, W, M, strideW, orderA);
       internal::int8::accumulate_limbs_diag(stream, range_k == 0 ? beta : 1, N, orderA, W, M, strideW, orderC, C);
-      IgemmStridedBatched<'U', 1>(handle, M, rem_k - iter_h, &A_k[iter_h], strideA, W, M, strideW, orderA);
+      IgemmStridedBatched<'U', 1>(handle, M, rem_k - iter_h, &A_k[iter_h], K, strideA, W, M, strideW, orderA);
       internal::int8::accumulate_limbs_diag(stream, 1, N, orderA, W, M, strideW, orderC, C);
     }
   }
@@ -161,67 +161,67 @@ template <int32_t Complex> static inline void i8herk_limbs(cudaStream_t stream, 
 }
 
 static inline void gemm_accum_crt_real(cudaStream_t stream, cublasHandle_t handle, int32_t M, int32_t N, int32_t K, int32_t orderA, const int8_t* A, uint32_t* C, int32_t* W) {
-  constexpr int32_t iter_k = 130816, iter_h = 65536;
+  constexpr int32_t iter_k = 131071 - alignmentK, iter_h = 65536;
   int64_t strideA = int64_t(N) * int64_t(K), strideW = int64_t(M) * int64_t(M);
   if (K <= iter_k) {
-    IgemmStridedBatched<'U', 1>(handle, M, K, A, strideA, W, M, strideW, orderA);
+    IgemmStridedBatched<'U', 1>(handle, M, K, A, K, strideA, W, M, strideW, orderA);
     internal::int8::accumulate_crt_diag_real(stream, 0, N, orderA, W, M, strideW, C);
   } else {
     int32_t rem_k = K % iter_k; rem_k = rem_k < iter_h ? (rem_k + iter_k) : rem_k;
     int32_t range_k = K - rem_k;
     for (int32_t k = 0; k < range_k; k += iter_k) {
       const int8_t* A_k = &A[k];
-      IgemmStridedBatched<'U', 1>(handle, M, iter_k, A_k, strideA, W, M, strideW, orderA);
+      IgemmStridedBatched<'U', 1>(handle, M, iter_k, A_k, K, strideA, W, M, strideW, orderA);
       internal::int8::accumulate_crt_diag_real(stream, int32_t(0 < k), N, orderA, W, M, strideW, C);
     }
 
     const int8_t* A_k = &A[range_k];
     if (rem_k <= iter_h) {
-      IgemmStridedBatched<'U', 1>(handle, M, rem_k, A_k, strideA, W, M, strideW, orderA);
+      IgemmStridedBatched<'U', 1>(handle, M, rem_k, A_k, K, strideA, W, M, strideW, orderA);
       internal::int8::accumulate_crt_diag_real(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C);
     } else {
-      IgemmStridedBatched<'U', 1>(handle, M, iter_h, A_k, strideA, W, M, strideW, orderA);
+      IgemmStridedBatched<'U', 1>(handle, M, iter_h, A_k, K, strideA, W, M, strideW, orderA);
       internal::int8::accumulate_crt_diag_real(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C);
-      IgemmStridedBatched<'U', 1>(handle, M, rem_k - iter_h, &A_k[iter_h], strideA, W, M, strideW, orderA);
+      IgemmStridedBatched<'U', 1>(handle, M, rem_k - iter_h, &A_k[iter_h], K, strideA, W, M, strideW, orderA);
       internal::int8::accumulate_crt_diag_real(stream, 1, N, orderA, W, M, strideW, C);
     }
   }
 }
 
 static inline void gemm_accum_crt_2m(cudaStream_t stream, cublasHandle_t handle, int32_t M, int32_t N, int32_t K, int32_t orderA, const int8_t* A, uint32_t* C, int32_t* W) {
-  constexpr int32_t iter_k = 130816, iter_h = 65536;
+  constexpr int32_t iter_k = 131071 - alignmentK, iter_h = 65536;
   int64_t strideA = int64_t(N) * int64_t(K), strideW = int64_t(M) * int64_t(M); int32_t gemm_len = std::min(orderA, U8CRT2M::len_2m_moduli);
   if (K <= iter_k) {
-    IgemmStridedBatched<'A', 2>(handle, M, K, A, strideA, W, M, strideW, gemm_len);
+    IgemmStridedBatched<'A', 2>(handle, M, K, A, K, strideA, W, M, strideW, gemm_len);
     internal::int8::accumulate_crt_rotate(stream, 0, N, orderA, W, M, strideW, C);
   } else {
     int32_t rem_k = K % iter_k; rem_k = rem_k < iter_h ? (rem_k + iter_k) : rem_k;
     int32_t range_k = K - rem_k;
     for (int32_t k = 0; k < range_k; k += iter_k) {
       const int8_t* A_k = &A[k];
-      IgemmStridedBatched<'A', 2>(handle, M, iter_k, A_k, strideA, W, M, strideW, gemm_len);
+      IgemmStridedBatched<'A', 2>(handle, M, iter_k, A_k, K, strideA, W, M, strideW, gemm_len);
       internal::int8::accumulate_crt_rotate(stream, int32_t(0 < k), N, orderA, W, M, strideW, C);
     }
 
     const int8_t* A_k = &A[range_k];
     if (rem_k <= iter_h) {
-      IgemmStridedBatched<'A', 2>(handle, M, rem_k, A_k, strideA, W, M, strideW, gemm_len);
+      IgemmStridedBatched<'A', 2>(handle, M, rem_k, A_k, K, strideA, W, M, strideW, gemm_len);
       internal::int8::accumulate_crt_rotate(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C);
     } else {
-      IgemmStridedBatched<'A', 2>(handle, M, iter_h, A_k, strideA, W, M, strideW, gemm_len);
+      IgemmStridedBatched<'A', 2>(handle, M, iter_h, A_k, K, strideA, W, M, strideW, gemm_len);
       internal::int8::accumulate_crt_rotate(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C);
-      IgemmStridedBatched<'A', 2>(handle, M, rem_k - iter_h, &A_k[iter_h], strideA, W, M, strideW, gemm_len);
+      IgemmStridedBatched<'A', 2>(handle, M, rem_k - iter_h, &A_k[iter_h], K, strideA, W, M, strideW, gemm_len);
       internal::int8::accumulate_crt_rotate(stream, 1, N, orderA, W, M, strideW, C);
     }
   }
 }
 
 template <char mode> static inline void gemm_accum_crt_cextra(cudaStream_t stream, cublasHandle_t handle, int32_t M, int32_t N, int32_t K, int32_t orderA, const int8_t* A, uint32_t* C, int32_t* W) {
-  constexpr int32_t iter_k = 130816, iter_h = 65536; constexpr char gemm_mode = mode == 'R' ? 'U' : 'A';
+  constexpr int32_t iter_k = 131071 - alignmentK, iter_h = 65536; constexpr char gemm_mode = mode == 'R' ? 'U' : 'A';
   int64_t strideA = int64_t(N) * int64_t(K), strideW = int64_t(M) * int64_t(M);
   const int8_t* A_e = &A[int64_t(N) * int64_t(K) * int64_t(U8CRT2M::len_2m_moduli) * int64_t(2)]; int32_t extra_len = orderA - U8CRT2M::len_2m_moduli;
   if (K <= iter_k) {
-    IgemmStridedBatched<gemm_mode, 3>(handle, M, K, A_e, strideA, W, M, strideW, extra_len);
+    IgemmStridedBatched<gemm_mode, 3>(handle, M, K, A_e, K, strideA, W, M, strideW, extra_len);
     if constexpr(mode == 'R') { internal::int8::accumulate_crt_extra_real(stream, 0, N, orderA, W, M, strideW, C); } else
     { internal::int8::accumulate_crt_extra_imag(stream, 0, N, orderA, W, M, strideW, C); }
   } else {
@@ -229,21 +229,21 @@ template <char mode> static inline void gemm_accum_crt_cextra(cudaStream_t strea
     int32_t range_k = K - rem_k;
     for (int32_t k = 0; k < range_k; k += iter_k) {
       const int8_t* A_k = &A_e[k];
-      IgemmStridedBatched<gemm_mode, 3>(handle, M, iter_k, A_k, strideA, W, M, strideW, extra_len);
+      IgemmStridedBatched<gemm_mode, 3>(handle, M, iter_k, A_k, K, strideA, W, M, strideW, extra_len);
       if constexpr(mode == 'R') { internal::int8::accumulate_crt_extra_real(stream, int32_t(0 < k), N, orderA, W, M, strideW, C); } else
       { internal::int8::accumulate_crt_extra_imag(stream, int32_t(0 < k), N, orderA, W, M, strideW, C); }
     }
 
     const int8_t* A_k = &A_e[range_k];
     if (rem_k <= iter_h) {
-      IgemmStridedBatched<gemm_mode, 3>(handle, M, rem_k, A_k, strideA, W, M, strideW, extra_len);
+      IgemmStridedBatched<gemm_mode, 3>(handle, M, rem_k, A_k, K, strideA, W, M, strideW, extra_len);
       if constexpr(mode == 'R') { internal::int8::accumulate_crt_extra_real(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C); } else
       { internal::int8::accumulate_crt_extra_imag(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C); }
     } else {
-      IgemmStridedBatched<gemm_mode, 3>(handle, M, iter_h, A_k, strideA, W, M, strideW, extra_len);
+      IgemmStridedBatched<gemm_mode, 3>(handle, M, iter_h, A_k, K, strideA, W, M, strideW, extra_len);
       if constexpr(mode == 'R') { internal::int8::accumulate_crt_extra_real(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C); } else
       { internal::int8::accumulate_crt_extra_imag(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C); }
-      IgemmStridedBatched<gemm_mode, 3>(handle, M, rem_k - iter_h, &A_k[iter_h], strideA, W, M, strideW, extra_len);
+      IgemmStridedBatched<gemm_mode, 3>(handle, M, rem_k - iter_h, &A_k[iter_h], K, strideA, W, M, strideW, extra_len);
       if constexpr(mode == 'R') { internal::int8::accumulate_crt_extra_real(stream, 1, N, orderA, W, M, strideW, C); } else
       { internal::int8::accumulate_crt_extra_imag(stream, 1, N, orderA, W, M, strideW, C); }
     }
