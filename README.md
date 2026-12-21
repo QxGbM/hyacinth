@@ -56,6 +56,19 @@ target_link_libraries(my_app PRIVATE Hyacin::hyacin)
 cuSOLVER, and, when enabled, NCCL. A build without NCCL also exports the
 `HYACIN_BUILD_NO_NCCL` definition to consumers of this target.
 
+## Run the tests
+
+Standalone builds enable CTest by default. After building, run
+
+```bash
+(cd build && ctest --output-on-failure)
+```
+
+The projection and low-rank fitting checks use one CUDA device. With NCCL
+enabled, a third check splits a matrix across the first two visible GPUs
+and verifies the global rank and singular values. CTest skips checks with
+too few visible devices. Configure with `-DBUILD_TESTING=OFF` to omit the tests.
+
 ## Choose a fitting routine
 
 | Routine | Result |

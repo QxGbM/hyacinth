@@ -1,0 +1,14 @@
+add_executable(hyacin_checks hyacin_checks.cpp)
+target_link_libraries(hyacin_checks PRIVATE hyacin)
+
+set(checks projection fit)
+if(USE_NCCL)
+  find_package(Threads REQUIRED)
+  target_link_libraries(hyacin_checks PRIVATE Threads::Threads)
+  list(APPEND checks distributed)
+endif()
+
+foreach(check IN LISTS checks)
+  add_test(NAME hyacin_${check} COMMAND hyacin_checks ${check})
+  set_tests_properties(hyacin_${check} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endforeach()

@@ -1,0 +1,202 @@
+// Adapted from QxGbM/numeric-bench tests/hyacin_checks.cpp and tests/hss_hyacin_checks.cu.
+#include <hyacin.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cmath>
+#include <complex>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string_view>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+namespace {
+
+void require(bool condition, const char* message) {
+  if (!condition) {
+    std::cerr << message << '\n';
+    std::exit(EXIT_FAILURE);
+  }
+}
+
+void check(cudaError_t status) {
+  require(status == cudaSuccess, cudaGetErrorString(status));
+}
+
+struct Handle {
+  hyacinHandle_t value{};
+  Handle() { hyacinCreate(&value); }
+  ~Handle() { hyacinDestroy(&value); }
+};
+
+template <class T>
+struct Buffer {
+  T* data = nullptr;
+  explicit Buffer(size_t count) { check(cudaMalloc(&data, count * sizeof(T))); }
+  explicit Buffer(const std::vector<T>& values) : Buffer(values.size()) {
+    check(cudaMemcpy(data, values.data(), values.size() * sizeof(T), cudaMemcpyHostToDevice));
+  }
+  ~Buffer() { cudaFree(data); }
+  Buffer(const Buffer&) = delete;
+  Buffer& operator=(const Buffer&) = delete;
+
+  void verify(const std::vector<T>& original) const {
+    std::vector<T> copy(original.size());
+    const size_t bytes = original.size() * sizeof(T);
+    check(cudaMemcpy(copy.data(), data, bytes, cudaMemcpyDeviceToHost));
+    require(std::memcmp(copy.data(), original.data(), bytes) == 0, "Projection modified its input");
+  }
+};
+
+template <class T, class Make>
+void projection(const hyacinHandle_t* handle, hyacinPrecision_t type, bool complex, Make make) {
+  std::cout << "Checking projection for precision " << type << std::endl;
+  // Padding must be ignored even when it dominates the norm.
+  std::vector<T> a(10, make(999, 0)), adjoint(9, make(999, 0)), v(6, make(999, 0));
+  for (int j = 0; j < 2; ++j) {
+    for (int i = 0; i < 3; ++i) {
+      a[i + 5*j] = make(1 + i + 3*j, 1);
+      adjoint[j + 3*i] = make(1 + i + 3*j, -1);
+    }
+  }
+  v[0] = v[3] = complex ? make(0, 2) : make(-2, 0);
+  v[1] = make(0, 0);
+  v[4] = make(1, 0);
+  Buffer<T> input(a), transposed(adjoint), basis(v);
+  for (char op : {'N', 'C'}) {
+    auto residual = [&](int rank) {
+      return hyacinCheckNorm(handle, op, 3, 2, op == 'N' ? input.data : transposed.data,
+                             op == 'N' ? 5 : 3, rank, rank ? basis.data : nullptr, rank ? 3 : 0, type);
+    };
+    require(std::abs(residual(0) - (complex ? 97. : 91.)) < 1.e-10, "Incorrect squared norm");
+    require(std::abs(residual(1) - (complex ? 80. : 77.)) < 1.e-10, "Incorrect rank-one projection");
+    require(std::abs(residual(2)) < 1.e-12, "Nonorthogonal basis should span the full space");
+  }
+  input.verify(a);
+  transposed.verify(adjoint);
+  basis.verify(v);
+}
+
+template <class T>
+void scalar_norm(const hyacinHandle_t* handle, T value, hyacinPrecision_t type) {
+  Buffer<T> input(std::vector<T>{value});
+  const double result = hyacinCheckNorm(handle, 'N', 1, 1, input.data, 1, 0, nullptr, 0, type);
+  const double expected = double(value) * double(value);
+  require(std::abs(result / expected - 1.) < 1.e-12, "Norm overflowed or underflowed in storage precision");
+}
+
+void check_projection() {
+  Handle handle;
+  projection<double>(&handle.value, HYACIN_F64, false, [](double x, double) { return x; });
+  projection<float>(&handle.value, HYACIN_F32, false, [](float x, float) { return x; });
+  projection<__half>(&handle.value, HYACIN_F16, false, [](float x, float) { return __float2half(x); });
+  projection<cuDoubleComplex>(&handle.value, HYACIN_F64_COMPLEX, true, make_cuDoubleComplex);
+  projection<cuComplex>(&handle.value, HYACIN_F32_COMPLEX, true, make_cuComplex);
+  projection<__half2>(&handle.value, HYACIN_F16_COMPLEX, true, __floats2half2_rn);
+  scalar_norm(&handle.value, 1.e20f, HYACIN_F32);
+  scalar_norm(&handle.value, __double2half(1.e-4), HYACIN_F16);
+}
+
+template <class T>
+void fit(const hyacinHandle_t* handle, int rows, int cols, hyacinPrecision_t type) {
+  std::vector<T> a(rows * cols);
+  for (int j = 0; j < cols; ++j) {
+    for (int i = 0; i < rows; ++i) {
+      if constexpr (std::is_same_v<T, double>) {
+        a[i + j*rows] = (1. + .2*i) * (.5 + .3*j) + .1 * std::sin(i + .2) * std::cos(j + .4);
+      } else {
+        const T u(1. + .2*i, .1*i), v(.5 + .3*j, -.2*j);
+        const T x(std::sin(i + .2), std::cos(i + .3)), y(std::cos(j + .4), std::sin(j + .5));
+        a[i + j*rows] = u*v + .1*x*y;
+      }
+    }
+  }
+  Buffer<T> input(a), basis(cols * cols);
+  Buffer<double> singular(cols);
+  const int rank = hyacinTsvdFit(handle, 1.e-8, 'N', rows, cols, cols, input.data, rows,
+                                  singular.data, basis.data, cols, rows, type);
+  require(rank == 2, "Expected rank two for the sum of two outer products");
+  std::vector<T> v(cols * rank);
+  check(cudaMemcpy(v.data(), basis.data, v.size() * sizeof(T), cudaMemcpyDeviceToHost));
+  // Compute A V V^H independently of the library's projection routine.
+  double error = 0., norm = 0.;
+  for (int i = 0; i < rows; ++i) {
+    std::vector<T> compact(rank);
+    for (int k = 0; k < rank; ++k)
+      for (int j = 0; j < cols; ++j)
+        compact[k] += a[i + j*rows] * v[j + k*cols];
+    for (int j = 0; j < cols; ++j) {
+      std::complex<double> reconstructed{};
+      for (int k = 0; k < rank; ++k)
+        reconstructed += compact[k] * std::conj(v[j + k*cols]);
+      error += std::norm(a[i + j*rows] - reconstructed);
+      norm += std::norm(a[i + j*rows]);
+    }
+  }
+  require(std::sqrt(error / norm) < 1.e-8, "TSVD reconstruction exceeded tolerance");
+}
+
+#ifndef HYACIN_BUILD_NO_NCCL
+void distributed_fit(int device, ncclComm_t comm) {
+  check(cudaSetDevice(device));
+  Handle handle;
+  handle.value.ncclComm = comm;
+  // Each GPU sees only two of the four nonzero diagonal entries.
+  std::vector<double> a(5 * 6);
+  for (int i = 0; i < 2; ++i) {
+    const int column = 2*device + i;
+    a[i + 5*column] = 4. - column;
+  }
+  Buffer<double> input(a), basis(36), singular(6);
+  const int rank = hyacinTsvdFit(&handle.value, 1.e-8, 'N', 5, 6, 6, input.data, 5,
+                                  singular.data, basis.data, 6, 10, HYACIN_F64);
+  require(rank == 4, "Distributed fit must recover global rank four");
+  double values[4];
+  check(cudaMemcpy(values, singular.data, sizeof(values), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < rank; ++i)
+    require(std::abs(values[i] - (4. - i)) < 1.e-8, "Incorrect global singular value");
+}
+
+void check_distributed() {
+  ncclComm_t comms[2];
+  const auto status = ncclCommInitAll(comms, 2, nullptr);
+  require(status == ncclSuccess, ncclGetErrorString(status));
+  std::thread peer(distributed_fit, 1, comms[1]);
+  distributed_fit(0, comms[0]);
+  peer.join();
+  for (auto comm : comms)
+    require(ncclCommDestroy(comm) == ncclSuccess, "NCCL teardown failed");
+}
+#endif
+
+} // namespace
+
+int main(int argc, char** argv) {
+  require(argc == 2, "Expected a check name");
+  const std::string_view name(argv[1]);
+  int count = 0;
+  const auto status = cudaGetDeviceCount(&count);
+  if (status == cudaErrorNoDevice || status == cudaErrorInsufficientDriver ||
+      (status == cudaSuccess && count < (name == "distributed" ? 2 : 1))) {
+    std::cout << "Insufficient visible CUDA devices for " << name << '\n';
+    return 77;
+  }
+  check(status);
+  if (name == "projection") {
+    check_projection();
+  } else if (name == "fit") {
+    Handle handle;
+    fit<double>(&handle.value, 10, 6, HYACIN_F64);
+    fit<double>(&handle.value, 6, 10, HYACIN_F64);
+    fit<std::complex<double>>(&handle.value, 10, 6, HYACIN_F64_COMPLEX);
+    fit<std::complex<double>>(&handle.value, 6, 10, HYACIN_F64_COMPLEX);
+#ifndef HYACIN_BUILD_NO_NCCL
+  } else if (name == "distributed") {
+    check_distributed();
+#endif
+  } else {
+    require(false, "Unknown check");
+  }
+}
