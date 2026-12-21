@@ -264,11 +264,12 @@ __global__ void potrf_iter_kernel(int32_t iterN, int32_t N, matrix_t* __restrict
       if (int32_t(threadIdx.x) == 0) { thread_c.idx = (e < thread_c.trace) ? (thread_c.idx - 1) : -1; *A = ext<matrix_t>(sqrt_fl(thread_c.real)); *work = thread_c; }
     }
     grid.sync();
-    if (int32_t(threadIdx.x) == 0) { r = *work; if (r.idx < 0 || N <= iterN) { p = false; }}
+    if (int32_t(threadIdx.x) == 0) { r = *work; if (r.idx < 0 || N <= iterN || N == 1) { p = false; }}
     cooperative_groups::this_thread_block().sync();
   }
 
-  if (tid == 0) { *out = M + int32_t(N == 1); }
+  // The last diagonal is already factored, but must pass both the pivot and rank tests.
+  if (tid == 0) { *out = M + int32_t(N == 1 && r.idx >= 0 && iterN == 0); }
 }
 
 template <class real_t, class matrix_t> static inline void write_log(double eps, int32_t K, int32_t N, int32_t rank, FILE* logger) { if (logger) {
@@ -304,15 +305,21 @@ static inline int32_t potrfp_dispatcher(cudaStream_t stream, double eps, int32_t
   double eps2 = eps * eps; void* initArgs[]{ &eps2, &N, &A, &lda_p1, &jpiv, &diag, &D };
   CUDA_CHECK(cudaLaunchCooperativeKernel(potrf_init_kernel<block_threads, real_t, matrix_t, idx_t>, grid, block_threads, initArgs, 0, stream));
 
-  int32_t iters = (K == N) ? 1 : (N - K);
-  if (iters < N) {
+  int32_t iters = N - K;
+  if (N > 1 && iters < N) {
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxBlocksPerSM, potrf_iter_kernel<block_threads, real_t, matrix_t, idx_t>, block_threads, 0));
     grid = std::min(std::min(grid_blocks, device_sms * maxBlocksPerSM), N);
     void* kernelArgs[]{ &iters, &N, &A, &lda, &jpiv, &diag, &D, &rank };
     CUDA_CHECK(cudaLaunchCooperativeKernel(potrf_iter_kernel<block_threads, real_t, matrix_t, idx_t>, grid, block_threads, kernelArgs, 0, stream));
-  } else { iters = int32_t(N == 1); }
+  } else if (N == 1) {
+    // Initialization leaves pivot index 0 for a positive diagonal and -1 otherwise.
+    const auto* pivot = &reinterpret_cast<const idx_t*>(D)->idx;
+    CUDA_CHECK(cudaMemcpyAsync(rank, pivot, sizeof(*rank), cudaMemcpyDeviceToHost, stream));
+  }
 
-  CUDA_CHECK(cudaStreamSynchronize(stream)); iters = rank[0];
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  if (N == 1) { *rank = int32_t(*rank >= 0); }
+  iters = *rank;
   write_log<real_t, matrix_t>(eps, K, N, iters, (FILE*)logger);
   return iters;
 }
