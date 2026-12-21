@@ -2,6 +2,7 @@
 #include <hyacin.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstdlib>
@@ -174,6 +175,50 @@ void check_single_column() {
   }
 }
 
+void check_rank_case(const hyacinHandle_t* handle, const std::vector<double>& matrix,
+                     int n, int cap, int expected, double residual, double eps = 1.e-8) {
+  Buffer<double> input(matrix), singular(cap);
+  Buffer<int32_t> pivots(n);
+  for (bool interpolate : {true, false}) {
+    // Reserve a guard column so an extra pivot is detected without an invalid write.
+    constexpr double sentinel = -999.;
+    Buffer<double> basis(std::vector<double>(n * (cap + 1), sentinel));
+    const int rank = interpolate
+      ? hyacinInterpolateFit(handle, eps, 'N', n, n, cap, input.data, n, pivots.data, basis.data, n, n, HYACIN_F64)
+      : hyacinTsvdFit(handle, eps, 'N', n, n, cap, input.data, n, singular.data, basis.data, n, n, HYACIN_F64);
+    std::vector<double> guard(n);
+    check(cudaMemcpy(guard.data(), basis.data + n * cap, n * sizeof(double), cudaMemcpyDeviceToHost));
+    const bool intact = std::all_of(guard.begin(), guard.end(), [](double x) { return x == sentinel; });
+    if (rank != expected || !intact) {
+      std::cerr << (interpolate ? "Interpolation" : "TSVD") << " N=" << n << " K=" << cap
+                << " rank=" << rank << " expected=" << expected
+                << " guard intact=" << intact << '\n';
+      std::exit(EXIT_FAILURE);
+    }
+    const double squared = hyacinCheckNorm(handle, 'N', n, n, input.data, n, rank, basis.data, n, HYACIN_F64);
+    require(std::abs(std::sqrt(squared) - residual) < 1.e-8, "Incorrect absolute residual under rank cap");
+  }
+}
+
+void check_rank_caps() {
+  Handle handle;
+  for (int n = 2; n <= 8; ++n) {
+    std::vector<double> diagonal(n * n);
+    for (int rank = 0; rank <= n; ++rank) {
+      if (rank > 0) diagonal[(rank - 1) * (n + 1)] = n - rank + 1;
+      for (int cap = 1; cap <= n; ++cap) {
+        // The discarded diagonal entries give the exact squared residual.
+        double squared = 0.;
+        for (int i = cap; i < rank; ++i) squared += (n - i) * (n - i);
+        check_rank_case(&handle.value, diagonal, n, cap, std::min(rank, cap), std::sqrt(squared));
+      }
+    }
+  }
+  // A duplicate column and a positive final pivot below the tolerance.
+  check_rank_case(&handle.value, {4,0,0, 0,2,0, 0,2,0}, 3, 3, 2, 0.);
+  check_rank_case(&handle.value, {4,0,0, 0,2,0, 0,0,1./1024}, 3, 3, 2, 1./1024, 1.e-3);
+}
+
 #ifndef HYACIN_BUILD_NO_NCCL
 void distributed_fit(int device, ncclComm_t comm) {
   check(cudaSetDevice(device));
@@ -224,6 +269,8 @@ int main(int argc, char** argv) {
     check_projection();
   } else if (name == "single_column") {
     check_single_column();
+  } else if (name == "rank_caps") {
+    check_rank_caps();
   } else if (name == "fit") {
     Handle handle;
     fit<double>(&handle.value, 10, 6, HYACIN_F64);
