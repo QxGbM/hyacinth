@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <stdint.h>
 #include <cublas_v2.h>
 
@@ -230,7 +231,6 @@ namespace device {
 #endif
 
 #ifndef NDEBUG
-#include <cassert>
 #define CUDA_CHECK(call) do { cudaError_t err = (call); assert(err == cudaSuccess); } while(0)
 #define CUBLAS_CHECK(call) do { cublasStatus_t err = (call); assert(err == CUBLAS_STATUS_SUCCESS); } while(0)
 #define CUSOLVER_CHECK(call) do { cusolverStatus_t err = (call); assert(err == CUSOLVER_STATUS_SUCCESS); } while(0)

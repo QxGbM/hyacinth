@@ -93,6 +93,7 @@ endif()
 
 message(STATUS "Will install to: ${CMAKE_INSTALL_PREFIX}")
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/include/hyacin.h DESTINATION include)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" DESTINATION share/licenses/hyacin)
 install(TARGETS hyacin EXPORT HyacinTargets LIBRARY DESTINATION lib ARCHIVE DESTINATION lib)
 install(EXPORT HyacinTargets FILE HyacinTargets.cmake NAMESPACE Hyacin:: DESTINATION lib/cmake)
 export(EXPORT HyacinTargets FILE HyacinTargets.cmake NAMESPACE Hyacin::)

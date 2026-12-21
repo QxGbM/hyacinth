@@ -309,6 +309,10 @@ construction using Hyacin compression.
 See [include/hyacin.h](include/hyacin.h) for the complete public API, precision
 identifiers, resource fields, and lower-level Gram construction routines.
 
+## License
+
+Hyacin is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
+
 ## Author
 
 Qianxiang Ma, Ph.D., Postdoctoral Researcher, RIKEN R-CCS.
