@@ -310,9 +310,15 @@ static inline int32_t potrfp_dispatcher(cudaStream_t stream, double eps, int32_t
     grid = std::min(std::min(grid_blocks, device_sms * maxBlocksPerSM), N);
     void* kernelArgs[]{ &iters, &N, &A, &lda, &jpiv, &diag, &D, &rank };
     CUDA_CHECK(cudaLaunchCooperativeKernel(potrf_iter_kernel<block_threads, real_t, matrix_t, idx_t>, grid, block_threads, kernelArgs, 0, stream));
-  } else { iters = int32_t(N == 1); }
+  } else if (N == 1) {
+    // Initialization leaves pivot index 0 for a positive diagonal and -1 otherwise.
+    const auto* pivot = &reinterpret_cast<const idx_t*>(D)->idx;
+    CUDA_CHECK(cudaMemcpyAsync(rank, pivot, sizeof(*rank), cudaMemcpyDeviceToHost, stream));
+  }
 
-  CUDA_CHECK(cudaStreamSynchronize(stream)); iters = rank[0];
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  if (N == 1) { *rank = int32_t(*rank >= 0); }
+  iters = *rank;
   write_log<real_t, matrix_t>(eps, K, N, iters, (FILE*)logger);
   return iters;
 }

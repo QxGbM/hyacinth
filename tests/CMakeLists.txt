@@ -12,3 +12,10 @@ foreach(check IN LISTS checks)
   add_test(NAME hyacin_${check} COMMAND hyacin_checks ${check})
   set_tests_properties(hyacin_${check} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endforeach()
+
+foreach(truncate IN ITEMS 0 1)
+  add_test(NAME hyacin_single_column_${truncate} COMMAND hyacin_checks single_column)
+  set_tests_properties(hyacin_single_column_${truncate} PROPERTIES
+    ENVIRONMENT "HYACIN_QRCP_TRUNCATE_RANK=${truncate}"
+    SKIP_RETURN_CODE 77 TIMEOUT 300)
+endforeach()

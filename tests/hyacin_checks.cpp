@@ -138,6 +138,42 @@ void fit(const hyacinHandle_t* handle, int rows, int cols, hyacinPrecision_t typ
   require(std::sqrt(error / norm) < 1.e-8, "TSVD reconstruction exceeded tolerance");
 }
 
+void check_single_column() {
+  Handle handle;
+  Buffer<double> basis(1), singular(1), interpolation(1);
+  Buffer<int32_t> pivot(1);
+  for (int expected : {0, 1}) {
+    // The nonzero column has norm 5. Use absolute residuals for both cases.
+    Buffer<double> input(std::vector<double>{3. * expected, 4. * expected, 0.});
+    auto check_fit = [&](int rank, const double* vectors) {
+      if (rank != expected) {
+        std::cerr << "Returned rank " << rank << ", expected " << expected << '\n';
+        std::exit(EXIT_FAILURE);
+      }
+      const double residual = hyacinCheckNorm(&handle.value, 'N', 3, 1, input.data, 3,
+                                               rank, vectors, 1, HYACIN_F64);
+      require(std::sqrt(residual) < 1.e-8, "Incorrect single-column projection");
+    };
+    std::cout << "Single-column TSVD, expected rank " << expected << std::endl;
+    check_fit(hyacinTsvdFit(&handle.value, 1.e-8, 'N', 3, 1, 1, input.data, 3,
+                            singular.data, basis.data, 1, 3, HYACIN_F64), basis.data);
+    if (expected == 1) {
+      double sigma;
+      check(cudaMemcpy(&sigma, singular.data, sizeof(sigma), cudaMemcpyDeviceToHost));
+      require(std::abs(sigma - 5.) < 1.e-8, "Incorrect single-column singular value");
+    }
+
+    std::cout << "Single-column interpolation, expected rank " << expected << std::endl;
+    check_fit(hyacinInterpolateFit(&handle.value, 1.e-8, 'N', 3, 1, 1, input.data, 3,
+                                   pivot.data, interpolation.data, 1, 3, HYACIN_F64), interpolation.data);
+    if (expected == 1) {
+      int32_t index;
+      check(cudaMemcpy(&index, pivot.data, sizeof(index), cudaMemcpyDeviceToHost));
+      require(index == 1, "Single-column pivot must be one-based");
+    }
+  }
+}
+
 #ifndef HYACIN_BUILD_NO_NCCL
 void distributed_fit(int device, ncclComm_t comm) {
   check(cudaSetDevice(device));
@@ -186,6 +222,8 @@ int main(int argc, char** argv) {
   check(status);
   if (name == "projection") {
     check_projection();
+  } else if (name == "single_column") {
+    check_single_column();
   } else if (name == "fit") {
     Handle handle;
     fit<double>(&handle.value, 10, 6, HYACIN_F64);
