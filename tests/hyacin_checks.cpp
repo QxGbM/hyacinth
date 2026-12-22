@@ -200,6 +200,36 @@ void check_rank_case(const hyacinHandle_t* handle, const std::vector<double>& ma
   }
 }
 
+void check_shared_energy() {
+  Handle handle;
+  handle.value.JacobiSVDSweeps = 0;
+  // The full budget is 101.45. The split budget (50.725) is smaller than
+  // the last diagonal, so both stages must keep all three directions.
+  for (int early : {0, 1}) {
+    handle.value.QRCPTruncateRank = early;
+    Buffer<double> gram(std::vector<double>{10000,0,0, 0,81,0, 0,0,64}), basis(9), singular(3);
+    const int rank = hyacinXGevd(&handle.value, 0.1, 3, 3, HYACIN_F64, basis.data, 3,
+                                 singular.data, HYACIN_F64, gram.data, 3);
+    const int expected = early ? 3 : 2;
+    require(rank == expected, "Incorrect TSVD truncation budget");
+  }
+}
+
+void check_energy_scan() {
+  Handle handle;
+  handle.value.JacobiSVDSweeps = 0;
+  // Cross the 512-value scan boundary. The final energy is smaller than
+  // one FP64 ulp of the prefix but larger than the allowed discarded energy.
+  constexpr int n = 513;
+  std::vector<double> diagonal(n * n);
+  for (int i = 0; i < n; ++i) diagonal[i * (n + 1)] = 1.;
+  diagonal.back() = std::ldexp(1., -80);
+  Buffer<double> gram(diagonal), basis(n * n), singular(n);
+  const int rank = hyacinXGevd(&handle.value, 1.e-14, n, n, HYACIN_F64, basis.data, n,
+                               singular.data, HYACIN_F64, gram.data, n);
+  require(rank == n, "Lost the last direction across the scan boundary");
+}
+
 void check_rank_caps() {
   Handle handle;
   for (int n = 2; n <= 8; ++n) {
@@ -269,6 +299,10 @@ int main(int argc, char** argv) {
     check_projection();
   } else if (name == "single_column") {
     check_single_column();
+  } else if (name == "shared_energy") {
+    check_shared_energy();
+  } else if (name == "energy_scan") {
+    check_energy_scan();
   } else if (name == "rank_caps") {
     check_rank_caps();
   } else if (name == "fit") {

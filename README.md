@@ -291,6 +291,13 @@ variables; set them before creating the handle. The corresponding fields in
 | `HYACIN_TCGEMM_TARGET_K` | `8192` | Target reduction segment length for CRT Tensor Core GEMM. |
 | `HYACIN_STRIDE_BATCH_PERF_PENALTY` | `1.3` | Cost multiplier used by automatic Gram algorithm selection. |
 
+The default TSVD path chooses Gram quantization from the requested tolerance.
+With early QRCP truncation enabled, pivoted Cholesky and the reduced SVD each
+use `eps / sqrt(2)`, splitting the squared Frobenius error budget equally.
+With early truncation disabled, Cholesky uses zero tolerance and the SVD
+uses the full `eps`. Pass the requested tolerance directly to the fit.
+For segmented fits this rule applies within each stage's tolerance.
+
 Hyacin favors bidiagonalization for FP64 computations on GPUs with limited FP64
 throughput. The backend also depends on early-truncation settings; see the
 [tuning comments in the public header](include/hyacin.h) for details.

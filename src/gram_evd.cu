@@ -102,7 +102,9 @@ static inline int32_t tsvd(cudaStream_t stream, cudaMemPool_t mempool, cublasHan
   CUDA_CHECK(cudaMallocFromPoolAsync((void**)&potrf_work, uint64_t(98304) + uint64_t(N) * uint64_t(sizeof(Rtype)), mempool, stream));
 
   constexpr double machine_eps = double(std::numeric_limits<real_t>::epsilon()); eps = std::clamp(std::abs(eps), machine_eps, 1.);
-  int32_t rank = internal::Cholesky::potrfp(stream, lrqr ? eps : 0., N, N, G, ldg, jpiv, potrf_work, r_ptr, logger);
+  // Split the squared Frobenius budget after Gram quantization, only when both stages truncate.
+  const double stage_eps = lrqr ? eps * std::sqrt(0.5) : eps;
+  int32_t rank = internal::Cholesky::potrfp(stream, lrqr ? stage_eps : 0., N, N, G, ldg, jpiv, potrf_work, r_ptr, logger);
   CUDA_CHECK(cudaFreeAsync(potrf_work, stream));
   if (0 < rank) {
     matrix_t* A = nullptr, *U = nullptr; real_t* sigma = nullptr;
@@ -130,13 +132,13 @@ static inline int32_t tsvd(cudaStream_t stream, cudaMemPool_t mempool, cublasHan
     }
 
     double* dnrm = nullptr; CUDA_CHECK(cudaMallocFromPoolAsync((void**)&dnrm, uint64_t(std::max(K, rank)) * uint64_t(sizeof(double)), mempool, stream));
-    CUDA_CHECK(cudaFreeAsync(A, stream)); find_srank_kernel<512> <<< 1, 512, 0, stream >>> (std::pow(eps, 2), rank, K, sigma, S, r_ptr, dnrm);
+    CUDA_CHECK(cudaFreeAsync(A, stream)); find_srank_kernel<512> <<< 1, 512, 0, stream >>> (stage_eps * stage_eps, rank, K, sigma, S, r_ptr, dnrm);
     CUDA_CHECK(cudaStreamSynchronize(stream)); rank = std::min(rank, *r_ptr);
     CUDA_CHECK(cudaFreeAsync(sigma, stream));
     CUDA_CHECK(cudaFreeAsync(dnrm, stream));
     internal::scatter_matcopy(stream, cublasH, 'A', N, rank, U, N, X, ldx);
     CUDA_CHECK(cudaFreeAsync(U, stream));
-    write_log<matrix_t>(eps, N, rank, K, sweeps, *r_ptr, (FILE*)logger); 
+    write_log<matrix_t>(stage_eps, N, rank, K, sweeps, *r_ptr, (FILE*)logger);
   } else { CUDA_CHECK(cudaFreeAsync(jpiv, stream)); }
   return rank;
 }
