@@ -8,7 +8,22 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
   include(CTest)
 endif()
 
-find_package(NvidiaCutlass CONFIG REQUIRED)
+find_package(NvidiaCutlass CONFIG QUIET)
+if(NOT TARGET nvidia::cutlass::cutlass)
+  include(FetchContent)
+  if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+  endif()
+  message(STATUS "NvidiaCutlass package not found. Using CUTLASS headers via FetchContent")
+  # Only the headers are needed. Skip CUTLASS's top-level project and install rules.
+  FetchContent_Declare(cutlass
+    URL https://github.com/NVIDIA/cutlass/archive/refs/tags/v4.9.0.tar.gz
+    URL_HASH SHA256=9d64fe4f29d02b040ee43907b20710e2951c75a9e42c0353fff3428d160ed3a5
+    SOURCE_SUBDIR include)
+  FetchContent_MakeAvailable(cutlass)
+  add_library(nvidia::cutlass::cutlass INTERFACE IMPORTED)
+  target_include_directories(nvidia::cutlass::cutlass INTERFACE "${cutlass_SOURCE_DIR}/include")
+endif()
 
 function(intblas_cuda_target target)
   target_link_libraries(${target} PRIVATE nvidia::cutlass::cutlass)

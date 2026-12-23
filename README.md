@@ -18,11 +18,13 @@ can then form the compact left factor with a matrix multiplication.
 ## Build and install
 
 Hyacin builds [IntBLAS](intblas/README.md) alongside the main library.
-You need a C++17 compiler, CMake 3.18 or newer, the CUDA Toolkit with cuBLAS
-and cuSOLVER, and the [installed CUTLASS CMake package](intblas/README.md#build-and-test).
-If CMake cannot locate CUTLASS, pass `-DNvidiaCutlass_DIR=/path/to/NvidiaCutlass`
-using the directory containing `NvidiaCutlassConfig.cmake`. NCCL is optional
-and enabled by default.
+You need a C++17 compiler, CMake 3.18 or newer, and the CUDA Toolkit with
+cuBLAS and cuSOLVER. NCCL is optional and enabled by default.
+
+CMake uses an installed `NvidiaCutlass` package when available. Otherwise
+it downloads the CUTLASS v4.9.0 headers from GitHub during configuration.
+See [IntBLAS build options](intblas/README.md#build-and-test) to select a
+package or use a local checkout offline.
 
 ```bash
 git clone https://github.com/QxGbM/hyacinth.git

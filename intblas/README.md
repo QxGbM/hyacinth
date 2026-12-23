@@ -39,23 +39,20 @@ SYRK. The host split-K implementation remains a test reference.
 
 ## Build and test
 
-IntBLAS requires CMake 3.18 or newer, the CUDA Toolkit with cuBLAS and
-the installed `NvidiaCutlass` CMake package. The build uses the header-only
-target `nvidia::cutlass::cutlass` privately. A source checkout can be installed
-with the following commands, tested with NVHPC 26.11, CUDA 13.4 and
-CUTLASS 4.9 (`12e371ab`) on SM86.
+IntBLAS requires CMake 3.18 or newer and the CUDA Toolkit with cuBLAS.
+Both the standalone and parent builds first look for an installed
+`NvidiaCutlass` package. If none is found, CMake uses `FetchContent` to
+download the [CUTLASS v4.9.0 release](https://github.com/NVIDIA/cutlass/releases/tag/v4.9.0)
+into the build tree and verifies the archive's SHA-256 checksum. Only
+the headers are used. No separate CUTLASS build or installation is needed.
 
-```bash
-cmake -S "$HOME/cutlass" -B build/cutlass \
-  -DCMAKE_CXX_COMPILER=nvc++ -DCMAKE_CUDA_ARCHITECTURES=86 \
-  -DCUTLASS_NVCC_ARCHS=86 -DCUTLASS_ENABLE_HEADERS_ONLY=ON \
-  -DCMAKE_INSTALL_PREFIX="$PWD/build/cutlass-prefix"
-cmake --install build/cutlass
-```
+To configure offline, use either of these options with the command below.
 
-Set `NvidiaCutlass_DIR` to the directory containing `NvidiaCutlassConfig.cmake`.
-Some installations use `lib` in place of `lib64`. Omit this option when the
-package is already on CMake's search path.
+- For an installed package, set `-DNvidiaCutlass_DIR=/path/to/NvidiaCutlass`
+  to the directory containing `NvidiaCutlassConfig.cmake`.
+- For a source checkout, set `-DFETCHCONTENT_SOURCE_DIR_CUTLASS="$HOME/cutlass"`.
+  If an installed package is also visible, add
+  `-DCMAKE_DISABLE_FIND_PACKAGE_NvidiaCutlass=ON` to select the checkout.
 
 From the repository root, run
 
@@ -64,8 +61,7 @@ cmake -S intblas -B build/intblas \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=nvc \
   -DCMAKE_CXX_COMPILER=nvc++ \
-  -DCMAKE_CUDA_ARCHITECTURES=86 \
-  -DNvidiaCutlass_DIR="$PWD/build/cutlass-prefix/lib64/cmake/NvidiaCutlass"
+  -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build build/intblas --parallel 2
 (cd build/intblas && ctest --output-on-failure)
 ```
@@ -89,9 +85,8 @@ For a standalone install, run
 `CMAKE_PREFIX_PATH` to that prefix in a consuming project and use
 `find_package(HyacinIntBLAS CONFIG REQUIRED)`.
 
-The parent always builds and installs IntBLAS. Configure it with the same
-`NvidiaCutlass_DIR`. Use the parent's build and install
-commands and `find_package(Hyacin CONFIG REQUIRED)`. Both configurations
+The parent always builds and installs IntBLAS. Use the parent's build and
+install commands and `find_package(Hyacin CONFIG REQUIRED)`. Both configurations
 provide `Hyacin::IntBLAS`. Link it with
 `target_link_libraries(my_app PRIVATE Hyacin::IntBLAS)`. Consumers need the
 CUDA Toolkit. CUTLASS headers and warning flags stay private to the build.
