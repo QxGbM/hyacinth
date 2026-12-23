@@ -98,6 +98,9 @@ CUDA Toolkit. CUTLASS headers and warning flags stay private to the build.
 
 ## Strided batched SYRK
 
+See the [tuning backlog](CONTRIBUTING.md) for the proposed host-side K
+segmentation experiment and A5000 measurements.
+
 [bench_syrk](benchmarks/bench_syrk.cu) compares three preinitialized RankK
 operators, a CuTe kernel and the public dispatch path with the 512-column
 cuBLAS baseline. Public timings include per-call setup. For column-major signed INT8 inputs
