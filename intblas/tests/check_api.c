@@ -53,6 +53,9 @@ int main(void) {
   }
   CUDA(cudaMemcpyAsync(a, input, sizeof(input), cudaMemcpyHostToDevice, stream));
   CUDA(cudaMemcpyAsync(x, half_input, sizeof(half_input), cudaMemcpyHostToDevice, stream));
+  BLAS(hyacin_intblas_i8_i32_gemm(&h, N, 96, K, a, LD, 0, a, LD, 0, c, LDC, 0, 1));
+  verify(stream, c, 96, 1, 0);
+  CUDA(cudaMemsetAsync(c, 0x55, sizeof(result), stream));
   BLAS(hyacin_intblas_i8_i32_gemm(&h, N, 96, K, a, LD, SA, a, LD, 0, c, LDC, SC, B));
   verify(stream, c, 96, B, 0);
   CUDA(cudaMemsetAsync(c, 0x55, sizeof(result), stream));

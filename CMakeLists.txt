@@ -39,7 +39,10 @@ target_include_directories(hyacin
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>)
-target_link_libraries(hyacin PUBLIC CUDA::cudart CUDA::cublas CUDA::cusolver)
+target_link_libraries(hyacin
+  PRIVATE Hyacin::IntBLAS
+  PUBLIC CUDA::cudart CUDA::cublas CUDA::cusolver)
+set_property(TARGET hyacin APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
 
 if(USE_NCCL)
   find_path(NCCL_INCLUDE_DIRS NAMES nccl.h HINTS ENV NCCL_PATH ENV CPATH ENV C_INCLUDE_PATH ENV CPLUS_INCLUDE_PATH PATH_SUFFIXES include)
@@ -62,7 +65,6 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
   include(CTest)
 endif()
 add_subdirectory(intblas)
-add_dependencies(hyacin hyacin-intblas)
 
 message(STATUS "Will install to: ${CMAKE_INSTALL_PREFIX}")
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/include/hyacin.h DESTINATION include)

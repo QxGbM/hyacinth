@@ -27,7 +27,9 @@ pass batch strides in elements. A single matrix uses batch count one.
 The handle caches device ID, SM version and SM count. The current selector
 uses SM version and batch count. SM count is available for future tuning.
 
-INT8 GEMM uses cuBLAS. On SM86, aligned INT8 upper SYRK defaults to a
+INT8 GEMM uses `cublasGemmEx` for one matrix and
+`cublasGemmStridedBatchedEx` for multiple matrices.
+On SM86, aligned INT8 upper SYRK defaults to a
 workspace-free CUTLASS RankK launch in `kBatched` mode. It uses 128×64×128
 for one matrix and 128×128×64 for multiple matrices. Other cases use the
 blocked cuBLAS path subject to cuBLAS layout constraints.

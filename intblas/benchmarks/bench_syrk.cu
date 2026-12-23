@@ -32,7 +32,7 @@ struct Problem {
   int32_t *ref, *out;
   cublasHandle_t handle;
 
-  // IgemmStridedBatched<'U', 1> in src/hyacin_herk.cpp starts with the remainder.
+  // Match Hyacin's original blocked cuBLAS baseline, starting with the remainder.
   void blocked() const {
     const int one = 1, zero = 0;
     for (int j = 0; j < n;) {

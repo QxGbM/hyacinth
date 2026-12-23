@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -50,6 +51,118 @@ struct Buffer {
     require(std::memcmp(copy.data(), original.data(), bytes) == 0, "Projection modified its input");
   }
 };
+
+// At K=8192 the scan returns to limbs after CRT at u=15. Check the
+// selected groups as well as the packed result against one forced CRT batch.
+void check_gram_selector() {
+  Handle handle;
+  auto& h = handle.value;
+  auto run = [&](int complex, int rows, const std::vector<int>& widths, char algorithm, const std::vector<int>& expected_orders) {
+    const int batches = int(widths.size()), m = rows * batches, n = 3;
+    const auto type = complex ? HYACIN_F64_COMPLEX : HYACIN_F64;
+    const int u = 30 - complex;
+    h.StrideBatchPerfPenalty = complex ? 2.5 : 1.3;
+    std::vector<double> input(m * n * (1 + complex));
+    for (int j = 0; j < n; ++j) {
+      for (int i = 0; i < m; ++i) {
+        const double scale = std::ldexp(1., widths[i / rows] - 30);
+        const int idx = (i + j * m) * (1 + complex);
+        input[idx] = scale * ((i + j) % 31 - 15) / 16.;
+        if (complex) input[idx + 1] = scale * ((3 * i + j) % 23 - 11) / 16.;
+      }
+    }
+    Buffer<double> a(input);
+    Buffer<int32_t> scales((batches + 1) * n);
+    hyacinXquantizeScaleBatch(&h, batches, rows, rows, n, type, a.data, m, u, scales.data);
+    constexpr int limbs = 2;
+    const int words = limbs * (1 + complex) * n * (n + 1) / 2;
+    Buffer<uint64_t> result(words);
+    auto gram = [&](char algorithm, int count) {
+      h.GramMatrixAlgorithm = algorithm;
+      hyacinXherkBatch(&h, count, m / count, m / count, n, type, a.data, m, u, scales.data, 0, limbs, result.data);
+      std::vector<uint64_t> packed(words);
+      check(cudaMemcpy(packed.data(), result.data, words * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+      return packed;
+    };
+    const auto reference = gram('C', 1);
+    FILE* log = std::tmpfile();
+    require(log != nullptr, "Cannot capture Gram dispatch");
+    h.logger = log;
+    const auto packed = gram(algorithm, batches);
+    h.logger = nullptr;
+    std::rewind(log);
+    char line[256];
+    int limb_groups = 0;
+    bool saw_crt = false;
+    while (std::fgets(line, sizeof(line), log)) {
+      if (std::strstr(line, "algo=TN,limbs")) {
+        const char* shape = std::strstr(line, "[K=");
+        int k = 0, order = 0;
+        require(shape && std::sscanf(shape, "[K=%d] [Order=%d]", &k, &order) == 2 &&
+                limb_groups < int(expected_orders.size()) && order == expected_orders[limb_groups] &&
+                (algorithm == 'L' || k == h.TCGemmTargetK), "Unexpected promoted limb group");
+        ++limb_groups;
+      }
+      saw_crt |= std::strstr(line, "algo=TN,crt") != nullptr;
+    }
+    std::fclose(log);
+    require(limb_groups == int(expected_orders.size()) && saw_crt == (algorithm == 'A'), "Unexpected Gram groups");
+    require(packed == reference, "Gram promotion changed the packed result");
+  };
+  for (int complex : {0, 1}) {
+    h.TCGemmTargetK = 8192;
+    run(complex, 4096, {30, 15, 20, 30}, 'A', {3});        // Exactly at the threshold.
+    run(complex, 2048, {30, 5, 10, 15, 20, 30}, 'A', {3}); // Orders 1 and 2 join 3.
+    run(complex, 2048, {30, 5, 10, 20}, 'A', {});          // All three join CRT.
+    run(complex, 4096, {30, 5, 10, 20}, 'L', {2, 4});
+    h.TCGemmTargetK = 16384;
+    run(complex, 4096, {30, 5, 10, 20}, 'L', {4});         // All four orders merge.
+    run(complex, 2048, {30, 5, 10, 20}, 'L', {4});         // Keep the undersized last limb.
+    h.TCGemmTargetK = 127;
+    run(complex, 64, {30, 5, 10, 20}, 'L', {1, 2, 3, 4}); // Pooling disabled.
+    h.TCGemmTargetK = 128;
+    run(complex, 64, {30, 5, 10, 20}, 'L', {2, 4});
+  }
+}
+
+// Two maximal INT8 products exercise the CRT tail that used to be split
+// again. Compare packed results with an explicit three-way reduction using
+// the same column scales, including complex CRT's extra moduli.
+void check_gram_segments() {
+  constexpr int block = 130944, m = 2 * block, n = 3;
+  Handle handle;
+  auto& h = handle.value;
+  h.TCGemmTargetK = m;
+  h.QuantizeBitCorrection = 12;
+  std::vector<cuDoubleComplex> input(m * n);
+  for (int j = 0; j < n; ++j)
+    for (int i = 0; i < m; ++i)
+      input[i + j * m] = make_cuDoubleComplex(((i + 5 * j) % 257 - 128) / 129., ((3 * i + j) % 127 - 63) / 65.);
+  Buffer<cuDoubleComplex> a(input);
+  Buffer<int32_t> scales(2 * n);
+  int32_t u, panels, limbs;
+  uint64_t stride;
+  constexpr auto type = HYACIN_F64_COMPLEX;
+  hyacinXherkBatchInit(&h, 1.e-14, m, n, type, &u, &panels, &limbs, &stride);
+  hyacinXquantizeScaleBatch(&h, 1, m, m, n, type, a.data, m, u, scales.data);
+  const size_t words = stride * panels * limbs;
+  Buffer<uint64_t> result(words);
+  auto gram = [&](int offset, int rows) {
+    hyacinXherkBatch(&h, 1, rows, rows, n, type, a.data + offset, m, u, scales.data,
+                     offset != 0, limbs, result.data);
+  };
+  std::vector<uint64_t> whole(words), split(words);
+  for (char algorithm : {'L', 'C'}) {
+    h.GramMatrixAlgorithm = algorithm;
+    gram(0, m);
+    check(cudaMemcpy(whole.data(), result.data, words * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+    gram(0, block);
+    gram(block, 65536);
+    gram(block + 65536, block - 65536);
+    check(cudaMemcpy(split.data(), result.data, words * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+    require(whole == split, "Gram output changed with the K partition");
+  }
+}
 
 template <class T, class Make>
 void projection(const hyacinHandle_t* handle, hyacinPrecision_t type, bool complex, Make make) {
@@ -295,7 +408,11 @@ int main(int argc, char** argv) {
     return 77;
   }
   check(status);
-  if (name == "projection") {
+  if (name == "gram_selector") {
+    check_gram_selector();
+  } else if (name == "gram_segments") {
+    check_gram_segments();
+  } else if (name == "projection") {
     check_projection();
   } else if (name == "single_column") {
     check_single_column();

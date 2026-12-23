@@ -6,6 +6,11 @@ static cublasStatus_t gemm(const Handle *h, int m, int n, int k,
                            const int8_t *a, int lda, int64_t sa, const int8_t *b, int ldb, int64_t sb,
                            int32_t *c, int ldc, int64_t sc, int batches) {
   const int one = 1, zero = 0;
+  if (batches == 1) {
+    return cublasGemmEx(h->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one,
+        a, CUDA_R_8I, lda, b, CUDA_R_8I, ldb, &zero, c, CUDA_R_32I, ldc,
+        CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
+  }
   return cublasGemmStridedBatchedEx(h->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one,
       a, CUDA_R_8I, lda, sa, b, CUDA_R_8I, ldb, sb, &zero, c, CUDA_R_32I, ldc, sc,
       batches, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);

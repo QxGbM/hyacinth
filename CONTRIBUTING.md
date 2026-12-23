@@ -74,8 +74,11 @@ matrix and record both intermediate and final ranks.
 ## INT8 Gram kernel comparison
 
 The [standalone benchmark](intblas/benchmarks/bench_syrk.cu) compares CUTLASS RankK
-against the 512-column cuBLAS loop from [hyacin_herk.cpp](src/hyacin_herk.cpp).
-Production still uses cuBLAS. Earlier cuBLASLt probes found no triangular
+against the original 512-column cuBLAS loop. [Hyacin](src/hyacin_herk.cpp)
+now routes strided batches through [IntBLAS](intblas/src/i8.cu). Aligned
+SM86 upper products use RankK. Other upper products retain the blocked
+cuBLAS fallback, and complex cross-panel products use full GEMM.
+Earlier cuBLASLt probes found no triangular
 I8I32 dispatch on this GPU, and the CUDA Tile variants were slower than cuBLAS.
 
 For column-major signed INT8 A, RankK reads Aᵀ as row-major and writes the
@@ -111,8 +114,7 @@ Initialization, transfers and validation are excluded.
 
 All medians above use M = 65,536 and N = 2,048. All shapes matched exactly,
 including a separate M = 1,024, N = 576, three-batch panel remainder test.
-Try 128×128×64 first for multiple batches. Check shorter reductions and
-end-to-end fit time before changing production dispatch.
+Check shorter reductions and end-to-end fit time before retuning dispatch.
 
 ## Open experiments
 
@@ -148,7 +150,7 @@ measurements do not establish a new universal default.
 - [ ] Profile the three-stage RankK loop against cuBLAS. Check overlap of
   loads with MMA work, barrier stalls and Tensor Core utilization. Compare
   useful triangle work with the extra entries computed in diagonal panels.
-- [ ] Profile the INT32 scratch buffer `W` written by cuBLAS and reread by
+- [ ] Profile the INT32 scratch buffer `W` written by IntBLAS and reread by
   the accumulation kernels in [hyacin_herk.cpp](src/hyacin_herk.cpp).
   Measure DRAM traffic, launches and time per stage before choosing tiles.
 - [ ] Start with `gemm_accum_crt_real` and [crt_diag_real.cu](src/crt_diag_real.cu).

@@ -1,45 +1,53 @@
 
 #include <hyacin.h>
+#include <hyacin_intblas.h>
 #include "internal.hpp"
 #include "crt_constants.hpp"
+#include <iterator>
+#include <limits>
+#include <tuple>
 #include <vector>
 #include <algorithm>
 #include <cstdio>
 
 constexpr int32_t alignmentN = 63, alignmentK = 127;
 
-static inline std::pair<int32_t, int32_t> gram_algorithm(char& alg, int32_t K, int32_t u, int32_t Complex, int32_t segmentK, double batch_penalty) {
-  constexpr int32_t limbs_u_list[12]{ 7, 14, 22, 30, 38, 46, 54, 62, 70, 78, 86, 94 };
-  u = std::max(0, u); K = (std::max(1, K) + alignmentK) & (~alignmentK); segmentK = alignmentK < segmentK ? std::min(segmentK, K) : K;
-  int32_t crt_bits = (u + u + 1) + int32_t(std::ceil(std::log2(double(segmentK))));
-  if (Complex && (alg == 'C' || alg == 'c')) {
-    if (crt_bits <= U8CRT2M::range[24]) {
-      int32_t orderA_crt = 1 + int32_t(std::distance(&U8CRT2M::range[0], std::lower_bound(&U8CRT2M::range[0], &U8CRT2M::range[25], crt_bits)));
-      alg = 'C'; return std::make_pair(orderA_crt, std::min(K, segmentK << (U8CRT2M::range[orderA_crt - 1] - crt_bits)));
-    } else { alg = 'C'; return std::make_pair(0, 0); }
-  } else if (!Complex && (alg == 'C' || alg == 'c')) {
-    if (crt_bits <= U8CRT::range[23]) {
-      int32_t orderA_crt = 1 + int32_t(std::distance(&U8CRT::range[0], std::lower_bound(&U8CRT::range[0], &U8CRT::range[24], crt_bits)));
-      alg = 'C'; return std::make_pair(orderA_crt, std::min(K, segmentK << (U8CRT::range[orderA_crt - 1] - crt_bits)));
-    } else { alg = 'C'; return std::make_pair(0, 0); }
-  } else {
-    int32_t orderA_limbs = 1 + std::distance(&limbs_u_list[0], std::lower_bound(&limbs_u_list[0], &limbs_u_list[12], u));
-    if (alg != 'L' && alg != 'l' && 2 < orderA_limbs) {
-      double cost_limbs = (batch_penalty * double(orderA_limbs) * 0.5) + double(uint32_t(orderA_limbs * (orderA_limbs - 1)) >> 1) + double(Complex ? orderA_limbs * orderA_limbs : 0);
-      if (Complex && crt_bits <= U8CRT2M::range[24]) {
-        int32_t orderA_crt = 1 + int32_t(std::distance(&U8CRT2M::range[0], std::lower_bound(&U8CRT2M::range[0], &U8CRT2M::range[25], crt_bits)));
-        double cost_crt = batch_penalty * (double(orderA_crt) + double(std::max(0, orderA_crt - U8CRT2M::len_2m_moduli)) * 0.5);
-        if (cost_crt < cost_limbs)
-        { alg = 'C'; return std::make_pair(orderA_crt, std::min(K, segmentK << (U8CRT2M::range[orderA_crt - 1] - crt_bits))); }
-      } else if (!Complex && crt_bits <= U8CRT::range[23]) {
-        int32_t orderA_crt = 1 + int32_t(std::distance(&U8CRT::range[0], std::lower_bound(&U8CRT::range[0], &U8CRT::range[24], crt_bits)));
-        double cost_crt = batch_penalty * double(orderA_crt) * 0.5;
-        if (cost_crt < cost_limbs)
-        { alg = 'C'; return std::make_pair(orderA_crt, std::min(K, segmentK << (U8CRT::range[orderA_crt - 1] - crt_bits))); }
+// Return the quantization order, upper u for the batch scan, and rows per product.
+static inline std::tuple<int32_t, int32_t, int32_t> gram_algorithm(
+    char& alg, int32_t K, int32_t u, int32_t Complex, int32_t segmentK, double batch_penalty) {
+  constexpr int32_t limbs_u_list[]{7, 14, 22, 30, 38, 46, 54, 62, 70, 78, 86, 94};
+  u = std::max(0, u);
+  K = (std::max(1, K) + alignmentK) & ~alignmentK;
+  segmentK = alignmentK < segmentK ? std::min(segmentK, K) : K;
+
+  const auto limb = std::lower_bound(std::begin(limbs_u_list), std::end(limbs_u_list), u);
+  const int32_t orderA_limbs = 1 + int32_t(limb - limbs_u_list);
+  const bool force_crt = alg == 'C' || alg == 'c';
+  if (force_crt || (alg != 'L' && alg != 'l' && orderA_limbs > 2)) {
+    const auto* range = Complex ? U8CRT2M::range : U8CRT::range;
+    const auto* end = Complex ? std::end(U8CRT2M::range) : std::end(U8CRT::range);
+    const int32_t crt_bits = 2 * u + 1 + int32_t(std::ceil(std::log2(double(segmentK))));
+    const auto* limit = std::lower_bound(range, end, crt_bits);
+    if (limit != end) {
+      const int32_t orderA_crt = 1 + int32_t(limit - range);
+      const double cost_limbs = batch_penalty * orderA_limbs * 0.5 + orderA_limbs * (orderA_limbs - 1) / 2
+                              + (Complex ? orderA_limbs * orderA_limbs : 0);
+      const double cost_crt = batch_penalty * (Complex
+          ? orderA_crt + 0.5 * std::max(0, orderA_crt - U8CRT2M::len_2m_moduli)
+          : orderA_crt * 0.5);
+      if (force_crt || cost_crt < cost_limbs) {
+        const int32_t slack = *limit - crt_bits;
+        alg = 'C';
+        // Each extra bit of u costs two CRT bits, while doubling K costs one.
+        return {orderA_crt, u + slack / 2, int32_t(std::min<int64_t>(K, int64_t(segmentK) << slack))};
       }
+    } else if (force_crt) {
+      alg = 'C';
+      return {0, u, 0};
     }
-    alg = 'L'; return std::make_pair(orderA_limbs, limbs_u_list[orderA_limbs - 1]);
   }
+  alg = 'L';
+  return {orderA_limbs, *limb, K};
 }
 
 extern "C" void hyacinXherkBatchInit(const hyacinHandle_t* handle, double eps, uint64_t M, int32_t N, hyacinPrecision_t Atype, int32_t* uA, int32_t* cPanels, int32_t* lPanels, uint64_t* stride) {
@@ -58,252 +66,180 @@ extern "C" void hyacinXherkBatchInit(const hyacinHandle_t* handle, double eps, u
   }
 }
 
-template <char mode> static inline void gemm_accum_cross(cudaStream_t stream, cublasHandle_t handle, int32_t M, int32_t N, int32_t K, int32_t sft, int32_t orderA, const int8_t* AT, const int8_t* A, int32_t beta, int32_t orderC, uint64_t* C, int32_t* W) {
-  constexpr int32_t iter_k = 131071 - alignmentK, iter_h = 65536;
-  const int32_t zero = 0, one = 1, gemmN = (N * orderA + alignmentN) & (~alignmentN);
-  if (K <= iter_k) {
-    CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, M, gemmN, K, &one, AT, CUDA_R_8I, K, A, CUDA_R_8I, K, &zero, W, CUDA_R_32I, M, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
-    if constexpr(mode == 'R') { internal::int8::accumulate_limbs_cross_real(stream, beta, N, sft, orderA, W, M, orderC, C); } else
-    { internal::int8::accumulate_limbs_cross_imag(stream, beta, N, sft, orderA, W, M, orderC, C); }
-  } else {
-    int32_t rem_k = K % iter_k; rem_k = rem_k < iter_h ? (rem_k + iter_k) : rem_k;
-    int32_t range_k = K - rem_k;
+namespace {
 
-    for (int32_t k = 0; k < range_k; k += iter_k) {
-      const int8_t* AT_k = &AT[k], *AN_k = &A[k];
-      CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, M, gemmN, iter_k, &one, AT_k, CUDA_R_8I, K, AN_k, CUDA_R_8I, K, &zero, W, CUDA_R_32I, M, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
-      if constexpr(mode == 'R') { internal::int8::accumulate_limbs_cross_real(stream, k == 0 ? beta : 1, N, sft, orderA, W, M, orderC, C); } else
-      { internal::int8::accumulate_limbs_cross_imag(stream, k == 0 ? beta : 1, N, sft, orderA, W, M, orderC, C); }
+// The worst signed INT8 product is (-128) * (-128). Both limb and CRT
+// kernels consume each INT32 dot product before starting the next segment.
+template <class Process>
+static inline void for_each_k_segment(int32_t K, int32_t beta, Process process) {
+  constexpr int32_t maxK = (std::numeric_limits<int32_t>::max() / (128 * 128)) & ~alignmentK;
+  constexpr int32_t halfK = 65536;
+  for (int32_t offset = 0; offset < K;) {
+    const int32_t remaining = K - offset;
+    int32_t length = remaining;
+    if (remaining > maxK) {
+      // Avoid leaving a short tail. K and both split sizes are 128-aligned.
+      length = remaining - maxK < halfK ? halfK : maxK;
     }
+    process(offset, length, offset == 0 ? beta : 1);
+    offset += length;
+  }
+}
 
-    const int8_t* AT_k = &AT[range_k], *AN_k = &A[range_k];
-    if (rem_k <= iter_k) {
-      CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, M, gemmN, rem_k, &one, AT_k, CUDA_R_8I, K, AN_k, CUDA_R_8I, K, &zero, W, CUDA_R_32I, M, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
-      if constexpr(mode == 'R') { internal::int8::accumulate_limbs_cross_real(stream, range_k == 0 ? beta : 1, N, sft, orderA, W, M, orderC, C); } else
-      { internal::int8::accumulate_limbs_cross_imag(stream, range_k == 0 ? beta : 1, N, sft, orderA, W, M, orderC, C); }
+enum class Product { Upper, Cross };
+
+// N is the logical panel width. Products write a padded square scratch tile.
+// Only the row offset and reduction length change between K segments.
+struct GramBatch {
+  const hyacin_intblas_handle_t& handle;
+  int32_t N, paddedN, K;
+  int32_t* scratch;
+
+  int64_t panel_stride() const { return int64_t(N) * K; }
+  int64_t scratch_stride() const { return int64_t(paddedN) * paddedN; }
+
+  template <Product product, int32_t panels>
+  inline void multiply(const int8_t* A, int32_t batches, int32_t length) const {
+    const int64_t stride = panel_stride() * panels;
+    if constexpr (product == Product::Upper) {
+      CUBLAS_CHECK(hyacin_intblas_i8_i32_upper_syrk(&handle, paddedN, length, A, K, stride,
+                                                    scratch, paddedN, scratch_stride(), batches));
     } else {
-      CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, M, gemmN, iter_h, &one, AT_k, CUDA_R_8I, K, AN_k, CUDA_R_8I, K, &zero, W, CUDA_R_32I, M, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
-      if constexpr(mode == 'R') { internal::int8::accumulate_limbs_cross_real(stream, range_k == 0 ? beta : 1, N, sft, orderA, W, M, orderC, C); } else
-      { internal::int8::accumulate_limbs_cross_imag(stream, range_k == 0 ? beta : 1, N, sft, orderA, W, M, orderC, C); }
-      CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, M, gemmN, rem_k - iter_h, &one, &AT_k[iter_h], CUDA_R_8I, K, &AN_k[iter_h], CUDA_R_8I, K, &zero, W, CUDA_R_32I, M, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
-      if constexpr(mode == 'R') { internal::int8::accumulate_limbs_cross_real(stream, 1, N, sft, orderA, W, M, orderC, C); } else
-      { internal::int8::accumulate_limbs_cross_imag(stream, 1, N, sft, orderA, W, M, orderC, C); }
+      CUBLAS_CHECK(hyacin_intblas_i8_i32_gemm(&handle, paddedN, paddedN, length,
+                                              A, K, stride, A + panel_stride(), K, stride,
+                                              scratch, paddedN, scratch_stride(), batches));
     }
   }
+};
+
+template <class Accumulate>
+static inline void limb_cross(cudaStream_t stream, const GramBatch& gram, const int8_t* left, const int8_t* right,
+                              int32_t shift, int32_t count, int32_t beta, int32_t orderC, uint64_t* C, Accumulate accumulate) {
+  const int32_t width = (gram.N * count + alignmentN) & ~alignmentN;
+  for_each_k_segment(gram.K, beta, [&](int32_t offset, int32_t length, int32_t add) {
+    CUBLAS_CHECK(hyacin_intblas_i8_i32_gemm(&gram.handle, gram.paddedN, width, length,
+                                            left + offset, gram.K, 0, right + offset, gram.K, 0,
+                                            gram.scratch, gram.paddedN, 0, 1));
+    accumulate(stream, add, gram.N, shift, count, gram.scratch, gram.paddedN, orderC, C);
+  });
 }
 
-template <char upperMode, int32_t panels> static inline void IgemmStridedBatched(cublasHandle_t handle, int32_t N, int32_t K, const int8_t* A, int32_t lda, int64_t strideA, int32_t* C, int32_t ldc, int64_t strideC, int32_t nbatches) {
-  constexpr int32_t StridedSyrkIncrementN = 512; const int32_t one = 1, zero = 0;
-  if constexpr(upperMode == 'U') {
-    int32_t iterN = N & (StridedSyrkIncrementN - 1); strideA *= int64_t(panels);
-    if (iterN) { CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, iterN, iterN, K,
-      &one, A, CUDA_R_8I, lda, strideA, A, CUDA_R_8I, lda, strideA, &zero, C, CUDA_R_32I, ldc, strideC, nbatches, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT)); }
-    while(iterN < N) {
-      const int8_t* A_iter = &A[int64_t(iterN) * int64_t(lda)]; int32_t* C_iter = &C[int64_t(iterN) * int64_t(ldc)]; iterN += StridedSyrkIncrementN;
-      CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, iterN, StridedSyrkIncrementN, K,
-        &one, A, CUDA_R_8I, lda, strideA, A_iter, CUDA_R_8I, lda, strideA, &zero, C_iter, CUDA_R_32I, ldc, strideC, nbatches, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
-  }} else {
-    const int8_t* AN; if constexpr(upperMode == 'U') { AN = A; } else { AN = &A[strideA]; } strideA *= int64_t(panels);
-    CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, N, K, &one, A, CUDA_R_8I, lda, strideA, AN, CUDA_R_8I, lda, strideA, &zero, C, CUDA_R_32I, ldc, strideC, nbatches, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
+template <int32_t Complex>
+static inline void i8herk_limbs(cudaStream_t stream, cudaMemPool_t mempool, const hyacin_intblas_handle_t& handle,
+                                int32_t M, int32_t N, int32_t orderA, int8_t* A, int32_t algnM,
+                                int32_t beta, int32_t orderC, uint64_t* C, FILE* logger) {
+  const int32_t algnN = (N + alignmentN) & ~alignmentN;
+  GramBatch gram{handle, N, algnN, algnM, nullptr};
+  CUDA_CHECK(cudaMallocFromPoolAsync((void**)&gram.scratch, gram.scratch_stride() * orderA * sizeof(int32_t), mempool, stream));
+  if (M < algnM) {
+    const int64_t columns = int64_t(N) * orderA * (Complex ? 3 : 1);
+    CUDA_CHECK(cudaMemset2DAsync(A + M, algnM, 0, algnM - M, columns, stream));
   }
+
+  for_each_k_segment(algnM, beta, [&](int32_t offset, int32_t length, int32_t add) {
+    gram.multiply<Product::Upper, 1>(A + offset, orderA, length);
+    internal::int8::accumulate_limbs_diag(stream, add, N, orderA, gram.scratch, algnN, gram.scratch_stride(), orderC, C);
+  });
+
+  // Each real limb pairs with its predecessors. Imaginary products pair
+  // every limb of the second panel group with the entire third group.
+  const int64_t stride = gram.panel_stride();
+  for (int32_t i = 1; i < orderA; ++i) {
+    limb_cross(stream, gram, A + i * stride, A, i * 8, i, 1, orderC, C, internal::int8::accumulate_limbs_cross_real);
+  }
+  if constexpr (Complex) {
+    const int8_t* second = A + orderA * stride;
+    const int8_t* third = second + orderA * stride;
+    for (int32_t i = 0; i < orderA; ++i) {
+      limb_cross(stream, gram, second + i * stride, third, i * 8, orderA, i == 0 ? beta : 1,
+                 orderC, C, internal::int8::accumulate_limbs_cross_imag);
+    }
+  }
+  CUDA_CHECK(cudaFreeAsync(gram.scratch, stream));
+  if (logger) std::fprintf(logger, "I8I32-GEMM-%s [algo=TN,limbs] [M=N=%d] [K=%d] [Order=%d]\n",
+                           Complex ? "COMPLEX" : "REAL", algnN, algnM, orderA);
 }
 
-static inline void gemm_accum_diag(cudaStream_t stream, cublasHandle_t handle, int32_t M, int32_t N, int32_t K, int32_t orderA, const int8_t* A, int32_t beta, int32_t orderC, uint64_t* C, int32_t* W) {
-  constexpr int32_t iter_k = 131071 - alignmentK, iter_h = 65536;
-  int64_t strideA = int64_t(N) * int64_t(K), strideW = int64_t(M) * int64_t(M);
-  if (K <= iter_k) {
-    IgemmStridedBatched<'U', 1>(handle, M, K, A, K, strideA, W, M, strideW, orderA);
-    internal::int8::accumulate_limbs_diag(stream, beta, N, orderA, W, M, strideW, orderC, C);
+// Each residue group starts from zero. The caller's beta applies only
+// when reconstructing the packed Gram matrix from the completed residues.
+template <Product product, int32_t panels, class Accumulate>
+static inline void crt_residues(cudaStream_t stream, const GramBatch& gram, const int8_t* input,
+                                int32_t count, int32_t orderA, uint32_t* B, Accumulate accumulate) {
+  for_each_k_segment(gram.K, 0, [&](int32_t offset, int32_t length, int32_t add) {
+    gram.multiply<product, panels>(input + offset, count, length);
+    accumulate(stream, add, gram.N, orderA, gram.scratch, gram.paddedN, gram.scratch_stride(), B);
+  });
+}
+
+template <int32_t Complex>
+static inline void i8herk_crt(cudaStream_t stream, cudaMemPool_t mempool, const hyacin_intblas_handle_t& handle,
+                              int32_t M, int32_t N, int32_t orderA, int8_t* A, int32_t algnM,
+                              int32_t beta, int32_t orderC, uint64_t* C, FILE* logger) {
+  const int32_t algnN = (N + alignmentN) & ~alignmentN;
+  const int32_t paired = std::min(orderA, U8CRT2M::len_2m_moduli);
+  const int32_t extra = orderA - paired;
+  const int32_t scratchCount = Complex ? std::max(orderA, U8CRT2M::len_2m_moduli) : orderA;
+  const int64_t packed = int64_t(N) * (int64_t(N) + 1) / 2;
+  GramBatch gram{handle, N, algnN, algnM, nullptr};
+  uint32_t* B = nullptr;
+  CUDA_CHECK(cudaMallocFromPoolAsync((void**)&gram.scratch, gram.scratch_stride() * scratchCount * sizeof(int32_t), mempool, stream));
+  CUDA_CHECK(cudaMallocFromPoolAsync((void**)&B, packed * ((orderA + 3) / 4) * (Complex ? sizeof(uint64_t) : sizeof(uint32_t)), mempool, stream));
+  if (M < algnM) {
+    const int64_t columns = int64_t(N) * (Complex ? 2 * orderA + extra : orderA);
+    CUDA_CHECK(cudaMemset2DAsync(A + M, algnM, 0, algnM - M, columns, stream));
+  }
+
+  if constexpr (Complex) {
+    crt_residues<Product::Cross, 2>(stream, gram, A, paired, orderA, B, internal::int8::accumulate_crt_rotate);
+    if (extra > 0) {
+      const int8_t* triples = A + 2 * paired * gram.panel_stride();
+      crt_residues<Product::Upper, 3>(stream, gram, triples, extra, orderA, B,
+                                      internal::int8::accumulate_crt_extra_real);
+      crt_residues<Product::Cross, 3>(stream, gram, triples + gram.panel_stride(), extra, orderA, B,
+                                      internal::int8::accumulate_crt_extra_imag);
+    }
   } else {
-    int32_t rem_k = K % iter_k; rem_k = rem_k < iter_h ? (rem_k + iter_k) : rem_k;
-    int32_t range_k = K - rem_k;
-
-    for (int32_t k = 0; k < range_k; k += iter_k) {
-      const int8_t* A_k = &A[k];
-      IgemmStridedBatched<'U', 1>(handle, M, iter_k, A_k, K, strideA, W, M, strideW, orderA);
-      internal::int8::accumulate_limbs_diag(stream, k == 0 ? beta : 1, N, orderA, W, M, strideW, orderC, C);
-    }
-
-    const int8_t* A_k = &A[range_k];
-    if (rem_k <= iter_k) {
-      IgemmStridedBatched<'U', 1>(handle, M, rem_k, A_k, K, strideA, W, M, strideW, orderA);
-      internal::int8::accumulate_limbs_diag(stream, range_k == 0 ? beta : 1, N, orderA, W, M, strideW, orderC, C);
-    } else {
-      IgemmStridedBatched<'U', 1>(handle, M, iter_h, A_k, K, strideA, W, M, strideW, orderA);
-      internal::int8::accumulate_limbs_diag(stream, range_k == 0 ? beta : 1, N, orderA, W, M, strideW, orderC, C);
-      IgemmStridedBatched<'U', 1>(handle, M, rem_k - iter_h, &A_k[iter_h], K, strideA, W, M, strideW, orderA);
-      internal::int8::accumulate_limbs_diag(stream, 1, N, orderA, W, M, strideW, orderC, C);
-    }
+    crt_residues<Product::Upper, 1>(stream, gram, A, orderA, orderA, B, internal::int8::accumulate_crt_diag_real);
   }
-}
-
-template <char mode> static inline void gemm_accum_iters(cudaStream_t stream, cublasHandle_t handle, int32_t M, int32_t N, int32_t K, int32_t orderA, const int8_t* A, int32_t beta, int32_t orderC, uint64_t* C, int32_t* W) {
-  int64_t strideA = int64_t(N) * int64_t(K);
-  if constexpr(mode == 'R') {
-    gemm_accum_diag(stream, handle, M, N, K, orderA, A, beta, orderC, C, W);
-    for (int32_t i = 1; i < orderA; ++i) { gemm_accum_cross<mode>(stream, handle, M, N, K, i << 3, i, &A[int64_t(i) * strideA], A, 1, orderC, C, W); }
-  } else { for (int32_t i = 0; i < orderA; ++i) { gemm_accum_cross<mode>(stream, handle, M, N, K, i << 3, orderA, &A[int64_t(i) * strideA], &A[int64_t(orderA) * strideA], beta || int32_t(0 < i), orderC, C, W); }}
-}
-
-template <int32_t Complex> static inline void i8herk_limbs(cudaStream_t stream, cudaMemPool_t mempool, cublasHandle_t handle, int32_t M, int32_t N, int32_t orderA, int8_t* A, int32_t algnM, int32_t beta, int32_t orderC, uint64_t* C, FILE* logger) {
-  int32_t algnN = (N + alignmentN) & (~alignmentN), *scratch = nullptr;
-  int64_t colsA = int64_t(N) * int64_t(orderA), strideA = int64_t(algnM) * colsA;
-  CUDA_CHECK(cudaMallocFromPoolAsync((void**)&scratch, uint64_t(algnN) * uint64_t(algnN) * uint64_t(orderA) * uint64_t(sizeof(int32_t)), mempool, stream));
-
-  if constexpr(Complex) { colsA *= uint64_t(3); }
-  if (M < algnM) { CUDA_CHECK(cudaMemset2DAsync(&A[M], uint64_t(algnM), 0, uint64_t(algnM - M), colsA, stream)); }
-
-  gemm_accum_iters<'R'>(stream, handle, algnN, N, algnM, orderA, A, beta, orderC, C, scratch);
-  if constexpr(Complex) { gemm_accum_iters<'I'>(stream, handle, algnN, N, algnM, orderA, &A[strideA], beta, orderC, C, scratch); }
-  CUDA_CHECK(cudaFreeAsync(scratch, stream));
-  if (logger) { if constexpr(Complex) { std::fprintf(logger, "I8I32-GEMM-COMPLEX [algo=TN,limbs] [M=N=%d] [K=%d] [Order=%d]\n", algnN, algnM, orderA); } else
-  { std::fprintf(logger, "I8I32-GEMM-REAL [algo=TN,limbs] [M=N=%d] [K=%d] [Order=%d]\n", algnN, algnM, orderA); }}
-}
-
-static inline void gemm_accum_crt_real(cudaStream_t stream, cublasHandle_t handle, int32_t M, int32_t N, int32_t K, int32_t orderA, const int8_t* A, uint32_t* C, int32_t* W) {
-  constexpr int32_t iter_k = 131071 - alignmentK, iter_h = 65536;
-  int64_t strideA = int64_t(N) * int64_t(K), strideW = int64_t(M) * int64_t(M);
-  if (K <= iter_k) {
-    IgemmStridedBatched<'U', 1>(handle, M, K, A, K, strideA, W, M, strideW, orderA);
-    internal::int8::accumulate_crt_diag_real(stream, 0, N, orderA, W, M, strideW, C);
+  CUDA_CHECK(cudaFreeAsync(gram.scratch, stream));
+  if constexpr (Complex) {
+    internal::int8::reconstruct_complex(stream, beta, packed, orderA, B, orderC, C);
   } else {
-    int32_t rem_k = K % iter_k; rem_k = rem_k < iter_h ? (rem_k + iter_k) : rem_k;
-    int32_t range_k = K - rem_k;
-    for (int32_t k = 0; k < range_k; k += iter_k) {
-      const int8_t* A_k = &A[k];
-      IgemmStridedBatched<'U', 1>(handle, M, iter_k, A_k, K, strideA, W, M, strideW, orderA);
-      internal::int8::accumulate_crt_diag_real(stream, int32_t(0 < k), N, orderA, W, M, strideW, C);
-    }
-
-    const int8_t* A_k = &A[range_k];
-    if (rem_k <= iter_h) {
-      IgemmStridedBatched<'U', 1>(handle, M, rem_k, A_k, K, strideA, W, M, strideW, orderA);
-      internal::int8::accumulate_crt_diag_real(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C);
-    } else {
-      IgemmStridedBatched<'U', 1>(handle, M, iter_h, A_k, K, strideA, W, M, strideW, orderA);
-      internal::int8::accumulate_crt_diag_real(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C);
-      IgemmStridedBatched<'U', 1>(handle, M, rem_k - iter_h, &A_k[iter_h], K, strideA, W, M, strideW, orderA);
-      internal::int8::accumulate_crt_diag_real(stream, 1, N, orderA, W, M, strideW, C);
-    }
+    internal::int8::reconstruct_real(stream, beta, packed, orderA, B, orderC, C);
   }
+  CUDA_CHECK(cudaFreeAsync(B, stream));
+  if (logger) std::fprintf(logger, "I8I32-GEMM-%s [algo=TN,crt] [M=N=%d] [K=%d] [Order=%d]\n",
+                           Complex ? "COMPLEX" : "REAL", algnN, algnM, orderA);
 }
 
-static inline void gemm_accum_crt_2m(cudaStream_t stream, cublasHandle_t handle, int32_t M, int32_t N, int32_t K, int32_t orderA, const int8_t* A, uint32_t* C, int32_t* W) {
-  constexpr int32_t iter_k = 131071 - alignmentK, iter_h = 65536;
-  int64_t strideA = int64_t(N) * int64_t(K), strideW = int64_t(M) * int64_t(M); int32_t gemm_len = std::min(orderA, U8CRT2M::len_2m_moduli);
-  if (K <= iter_k) {
-    IgemmStridedBatched<'A', 2>(handle, M, K, A, K, strideA, W, M, strideW, gemm_len);
-    internal::int8::accumulate_crt_rotate(stream, 0, N, orderA, W, M, strideW, C);
-  } else {
-    int32_t rem_k = K % iter_k; rem_k = rem_k < iter_h ? (rem_k + iter_k) : rem_k;
-    int32_t range_k = K - rem_k;
-    for (int32_t k = 0; k < range_k; k += iter_k) {
-      const int8_t* A_k = &A[k];
-      IgemmStridedBatched<'A', 2>(handle, M, iter_k, A_k, K, strideA, W, M, strideW, gemm_len);
-      internal::int8::accumulate_crt_rotate(stream, int32_t(0 < k), N, orderA, W, M, strideW, C);
-    }
-
-    const int8_t* A_k = &A[range_k];
-    if (rem_k <= iter_h) {
-      IgemmStridedBatched<'A', 2>(handle, M, rem_k, A_k, K, strideA, W, M, strideW, gemm_len);
-      internal::int8::accumulate_crt_rotate(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C);
-    } else {
-      IgemmStridedBatched<'A', 2>(handle, M, iter_h, A_k, K, strideA, W, M, strideW, gemm_len);
-      internal::int8::accumulate_crt_rotate(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C);
-      IgemmStridedBatched<'A', 2>(handle, M, rem_k - iter_h, &A_k[iter_h], K, strideA, W, M, strideW, gemm_len);
-      internal::int8::accumulate_crt_rotate(stream, 1, N, orderA, W, M, strideW, C);
-    }
-  }
-}
-
-template <char mode> static inline void gemm_accum_crt_cextra(cudaStream_t stream, cublasHandle_t handle, int32_t M, int32_t N, int32_t K, int32_t orderA, const int8_t* A, uint32_t* C, int32_t* W) {
-  constexpr int32_t iter_k = 131071 - alignmentK, iter_h = 65536; constexpr char gemm_mode = mode == 'R' ? 'U' : 'A';
-  int64_t strideA = int64_t(N) * int64_t(K), strideW = int64_t(M) * int64_t(M);
-  const int8_t* A_e = &A[int64_t(N) * int64_t(K) * int64_t(U8CRT2M::len_2m_moduli) * int64_t(2)]; int32_t extra_len = orderA - U8CRT2M::len_2m_moduli;
-  if (K <= iter_k) {
-    IgemmStridedBatched<gemm_mode, 3>(handle, M, K, A_e, K, strideA, W, M, strideW, extra_len);
-    if constexpr(mode == 'R') { internal::int8::accumulate_crt_extra_real(stream, 0, N, orderA, W, M, strideW, C); } else
-    { internal::int8::accumulate_crt_extra_imag(stream, 0, N, orderA, W, M, strideW, C); }
-  } else {
-    int32_t rem_k = K % iter_k; rem_k = rem_k < iter_h ? (rem_k + iter_k) : rem_k;
-    int32_t range_k = K - rem_k;
-    for (int32_t k = 0; k < range_k; k += iter_k) {
-      const int8_t* A_k = &A_e[k];
-      IgemmStridedBatched<gemm_mode, 3>(handle, M, iter_k, A_k, K, strideA, W, M, strideW, extra_len);
-      if constexpr(mode == 'R') { internal::int8::accumulate_crt_extra_real(stream, int32_t(0 < k), N, orderA, W, M, strideW, C); } else
-      { internal::int8::accumulate_crt_extra_imag(stream, int32_t(0 < k), N, orderA, W, M, strideW, C); }
-    }
-
-    const int8_t* A_k = &A_e[range_k];
-    if (rem_k <= iter_h) {
-      IgemmStridedBatched<gemm_mode, 3>(handle, M, rem_k, A_k, K, strideA, W, M, strideW, extra_len);
-      if constexpr(mode == 'R') { internal::int8::accumulate_crt_extra_real(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C); } else
-      { internal::int8::accumulate_crt_extra_imag(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C); }
-    } else {
-      IgemmStridedBatched<gemm_mode, 3>(handle, M, iter_h, A_k, K, strideA, W, M, strideW, extra_len);
-      if constexpr(mode == 'R') { internal::int8::accumulate_crt_extra_real(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C); } else
-      { internal::int8::accumulate_crt_extra_imag(stream, int32_t(0 < range_k), N, orderA, W, M, strideW, C); }
-      IgemmStridedBatched<gemm_mode, 3>(handle, M, rem_k - iter_h, &A_k[iter_h], K, strideA, W, M, strideW, extra_len);
-      if constexpr(mode == 'R') { internal::int8::accumulate_crt_extra_real(stream, 1, N, orderA, W, M, strideW, C); } else
-      { internal::int8::accumulate_crt_extra_imag(stream, 1, N, orderA, W, M, strideW, C); }
-    }
-  }
-}
-
-template <int32_t Complex> static inline void i8herk_crt(cudaStream_t stream, cudaMemPool_t mempool, cublasHandle_t handle, int32_t M, int32_t N, int32_t orderA, int8_t* A, int32_t algnM, int32_t beta, int32_t orderC, uint64_t* C, FILE* logger) {
-  int32_t algnN = (N + alignmentN) & (~alignmentN);
-  if constexpr(Complex) { 
-    int64_t colsA = int64_t(N) * int64_t(orderA * 2 + std::max(orderA - U8CRT2M::len_2m_moduli, 0)), strideB = (int64_t(N) * int64_t(N) + int64_t(N)) / int64_t(2);
-    int32_t* scratch = nullptr; uint32_t* B = nullptr;
-    CUDA_CHECK(cudaMallocFromPoolAsync((void**)&scratch, uint64_t(algnN) * uint64_t(algnN) * uint64_t(std::max(orderA, U8CRT2M::len_2m_moduli)) * uint64_t(sizeof(int32_t)), mempool, stream));
-    CUDA_CHECK(cudaMallocFromPoolAsync((void**)&B, uint64_t(strideB) * uint64_t((orderA + 3) / 4) * uint64_t(sizeof(uint64_t)), mempool, stream));
-
-    if (M < algnM) { CUDA_CHECK(cudaMemset2DAsync(&A[M], uint64_t(algnM), 0, uint64_t(algnM - M), colsA, stream)); }
-    gemm_accum_crt_2m(stream, handle, algnN, N, algnM, orderA, A, B, scratch);
-    if (U8CRT2M::len_2m_moduli < orderA) {
-      gemm_accum_crt_cextra<'R'>(stream, handle, algnN, N, algnM, orderA, A, B, scratch);
-      gemm_accum_crt_cextra<'I'>(stream, handle, algnN, N, algnM, orderA, &A[int64_t(algnM) * int64_t(N)], B, scratch); 
-    }
-    CUDA_CHECK(cudaFreeAsync(scratch, stream)); internal::int8::reconstruct_complex(stream, beta, strideB, orderA, B, orderC, C);
-    CUDA_CHECK(cudaFreeAsync(B, stream));
-  } else {
-    int64_t colsA = int64_t(N) * int64_t(orderA), strideB = (int64_t(N) * int64_t(N) + int64_t(N)) / int64_t(2);
-    int32_t* scratch = nullptr; uint32_t* B = nullptr;
-    CUDA_CHECK(cudaMallocFromPoolAsync((void**)&scratch, uint64_t(algnN) * uint64_t(algnN) * uint64_t(orderA) * uint64_t(sizeof(int32_t)), mempool, stream));
-    CUDA_CHECK(cudaMallocFromPoolAsync((void**)&B, uint64_t(strideB) * uint64_t((orderA + 3) / 4) * uint64_t(sizeof(uint32_t)), mempool, stream));
-
-    if (M < algnM) { CUDA_CHECK(cudaMemset2DAsync(&A[M], uint64_t(algnM), 0, uint64_t(algnM - M), colsA, stream)); }
-    gemm_accum_crt_real(stream, handle, algnN, N, algnM, orderA, A, B, scratch); CUDA_CHECK(cudaFreeAsync(scratch, stream));
-    internal::int8::reconstruct_real(stream, beta, strideB, orderA, B, orderC, C); CUDA_CHECK(cudaFreeAsync(B, stream));
-  }
-  if (logger) { if constexpr(Complex) { std::fprintf(logger, "I8I32-GEMM-COMPLEX [algo=TN,crt] [M=N=%d] [K=%d] [Order=%d]\n", algnN, algnM, orderA); } else
-  { std::fprintf(logger, "I8I32-GEMM-REAL [algo=TN,crt] [M=N=%d] [K=%d] [Order=%d]\n", algnN, algnM, orderA); }}
-}
+} // namespace
 
 template <class matrix_t> static inline void herk_dispatcher(const hyacinHandle_t* handle, int32_t M, int32_t N, const matrix_t* A, int32_t lda, int32_t u, const int32_t* vexp, int32_t beta, int32_t orderC, uint64_t* C) {
   constexpr int32_t Complex = int32_t(std::is_same_v<matrix_t, cuDoubleComplex> || std::is_same_v<matrix_t, cuComplex> || std::is_same_v<matrix_t, __half2>);
   constexpr uint64_t elem = uint64_t(Complex ? sizeof(uint64_t) : sizeof(uint32_t));
-  cudaStream_t stream = handle->cudaStream; cudaMemPool_t mempool = handle->mempool; cublasHandle_t cublasH = handle->cublasHandle;
+  cudaStream_t stream = handle->cudaStream; cudaMemPool_t mempool = handle->mempool;
   if ((M <= 0 || u < 0) && beta == 0) { CUDA_CHECK(cudaMemsetAsync(C, 0, uint64_t(N) * uint64_t(N + 1) * uint64_t(orderC) * elem, stream)); return; }
 
-  char alg = handle->GramMatrixAlgorithm; std::pair<int32_t, int32_t> param = gram_algorithm(alg, M, u + Complex, Complex, handle->TCGemmTargetK, handle->StrideBatchPerfPenalty);
-  int32_t orderA = param.first, algnM = (M + alignmentK) & (~alignmentK), algnN = (N + alignmentN) & (~alignmentN); 
+  hyacin_intblas_handle_t intblas{};
+  CUBLAS_CHECK(hyacin_intblas_init(&intblas, handle->cublasHandle));
+  char alg = handle->GramMatrixAlgorithm;
+  const auto [orderA, scan_u, algnM] = gram_algorithm(alg, M, u + Complex, Complex, handle->TCGemmTargetK, handle->StrideBatchPerfPenalty);
+  const int32_t algnN = (N + alignmentN) & ~alignmentN;
   if (alg == 'L') {
     uint64_t strideA = uint64_t(algnM) * uint64_t(N) * uint64_t(orderA), a_len = uint64_t(algnM) * uint64_t(algnN - N);
     if constexpr(Complex) { a_len += strideA * uint64_t(3); } else { a_len += strideA; }
     int8_t* W = nullptr; CUDA_CHECK(cudaMallocFromPoolAsync((void**)&W, a_len, mempool, stream));
     internal::int8::quantize_limbs(stream, M, N, orderA, A, lda, vexp, W, algnM);
-    i8herk_limbs<Complex>(stream, mempool, cublasH, M, N, orderA, W, algnM, beta, orderC, C, (FILE*)handle->logger);
+    i8herk_limbs<Complex>(stream, mempool, intblas, M, N, orderA, W, algnM, beta, orderC, C, (FILE*)handle->logger);
     CUDA_CHECK(cudaFreeAsync(W, stream));
   } else {
-    int32_t segM = param.second;
-    uint64_t strideA = uint64_t(segM) * uint64_t(N), a_len = uint64_t(segM) * uint64_t(algnN - N);
+    uint64_t strideA = uint64_t(algnM) * uint64_t(N), a_len = uint64_t(algnM) * uint64_t(algnN - N);
     if constexpr(Complex) { a_len += strideA * uint64_t(orderA * 2 + std::max(orderA - U8CRT2M::len_2m_moduli, 0)); } else { a_len += strideA * uint64_t(orderA); }
     int8_t* W = nullptr; CUDA_CHECK(cudaMallocFromPoolAsync((void**)&W, a_len, mempool, stream));
-    for (int32_t y = 0; y < M; y += segM) {
-      int32_t rows = std::min(M - y, segM);
-      internal::int8::quantize_crt(stream, rows, N, orderA, &A[y], lda, vexp, W, segM);
-      i8herk_crt<Complex>(stream, mempool, cublasH, rows, N, orderA, W, segM, beta, orderC, C, (FILE*)handle->logger); beta = 1;
+    for (int32_t y = 0; y < M; y += algnM) {
+      int32_t rows = std::min(M - y, algnM);
+      internal::int8::quantize_crt(stream, rows, N, orderA, &A[y], lda, vexp, W, algnM);
+      i8herk_crt<Complex>(stream, mempool, intblas, rows, N, orderA, W, algnM, beta, orderC, C, (FILE*)handle->logger); beta = 1;
     }
     CUDA_CHECK(cudaFreeAsync(W, stream));
   }
@@ -311,14 +247,20 @@ template <class matrix_t> static inline void herk_dispatcher(const hyacinHandle_
 
 template <class matrix_t> static inline void herk_batch_dispatcher(const hyacinHandle_t* handle, int32_t batches, int32_t segM, int32_t lastM, int32_t N, const matrix_t* A, int32_t lda, int32_t u, const int32_t* vexp, int32_t beta, int32_t orderC, uint64_t* C) {
   constexpr int32_t Complex = int32_t(std::is_same_v<matrix_t, cuDoubleComplex> || std::is_same_v<matrix_t, cuComplex> || std::is_same_v<matrix_t, __half2>);
-  cudaStream_t stream = handle->cudaStream; cudaMemPool_t mempool = handle->mempool; cublasHandle_t cublasH = handle->cublasHandle; 
+  cudaStream_t stream = handle->cudaStream; cudaMemPool_t mempool = handle->mempool;
+  hyacin_intblas_handle_t intblas{};
+  CUBLAS_CHECK(hyacin_intblas_init(&intblas, handle->cublasHandle));
   int32_t* segU = nullptr; CUDA_CHECK(cudaMallocFromPoolAsync((void**)&segU, uint64_t(sizeof(int32_t)) * uint64_t(batches), mempool, stream));
   internal::int8::vector_range(stream, batches, N, u + Complex, vexp, segU); 
 
   int32_t u_floor = Complex, u_ceil = Complex + u, M = (batches - 1) * segM + lastM; std::vector<std::pair<int32_t, int32_t>> limb_batches;
   while (u_floor <= u_ceil) {
-    char algo = handle->GramMatrixAlgorithm; std::pair<int32_t, int32_t> param = gram_algorithm(algo, M, u_floor, Complex, handle->TCGemmTargetK, handle->StrideBatchPerfPenalty);
-    if (algo == 'L') { u_floor = 1 + param.second; limb_batches.emplace_back(param); } else { u_floor = 1 + u_ceil; }
+    char algo = handle->GramMatrixAlgorithm;
+    const auto [order, scan_u, rows] = gram_algorithm(algo, M, u_floor, Complex, handle->TCGemmTargetK, handle->StrideBatchPerfPenalty);
+    // A later limb order can become competitive again after a CRT choice.
+    // Segments in a skipped range join the next limb group that fits.
+    if (algo == 'L') limb_batches.emplace_back(order, scan_u);
+    u_floor = scan_u + 1;
   }
   std::vector<int32_t> segmentsU(batches);
   CUDA_CHECK(cudaMemcpyAsync(&segmentsU[0], segU, uint64_t(batches) * uint64_t(sizeof(int32_t)), cudaMemcpyDeviceToHost, stream));
@@ -333,9 +275,43 @@ template <class matrix_t> static inline void herk_batch_dispatcher(const hyacinH
     } else { segmentsU[i] = -1; }
   }
 
-  int32_t ceil_batch_rows = batchRows.back(); char algo = handle->GramMatrixAlgorithm;
-  std::pair<int32_t, int32_t> ceil_batch = gram_algorithm(algo, ceil_batch_rows, u_ceil, Complex, handle->TCGemmTargetK, handle->StrideBatchPerfPenalty);
-  if (algo == 'L') { limb_batches.emplace_back(ceil_batch); }
+  int32_t ceil_batch_rows = batchRows.back();
+  char algo = handle->GramMatrixAlgorithm;
+  auto [ceil_order, ceil_u, ceil_rows] = gram_algorithm(algo, ceil_batch_rows, u_ceil, Complex,
+                                                       handle->TCGemmTargetK, handle->StrideBatchPerfPenalty);
+  if (algo == 'L') { limb_batches.emplace_back(ceil_order, ceil_u); }
+
+  // Pool small groups upward, stopping at the last populated group even
+  // when it is undersized. Empty orders must not create extra products.
+  const int32_t min_batch_rows = handle->TCGemmTargetK;
+  if (min_batch_rows > alignmentK) {
+    int32_t last = int32_t(batchRows.size()) - 1;
+    while (last > 0 && batchRows[last] == 0) --last;
+    std::vector<int32_t> destination(batchRows.size());
+    int32_t first = 0, pending = 0;
+    for (int32_t b = 0; b <= last; ++b) {
+      if (batchRows[b] > 0) {
+        pending += batchRows[b];
+        batchRows[b] = 0;
+        if (pending >= min_batch_rows || b == last) {
+          std::fill(destination.begin() + first, destination.begin() + b + 1, b);
+          batchRows[b] = pending;
+          first = b + 1;
+          pending = 0;
+        }
+      }
+    }
+    for (auto& group : segmentsU) {
+      if (group >= 0) group = destination[group];
+    }
+    // Recompute the CRT order and flush size if pooling added limb rows.
+    if (algo == 'C' && batchRows.back() > ceil_batch_rows) {
+      ceil_batch_rows = batchRows.back();
+      std::tie(ceil_order, ceil_u, ceil_rows) = gram_algorithm(algo, ceil_batch_rows, u_ceil, Complex,
+                                                             handle->TCGemmTargetK, handle->StrideBatchPerfPenalty);
+    }
+  }
+
   int32_t algnN = (N + alignmentN) & (~alignmentN), n_limb_batches = int32_t(limb_batches.size());
   for (int32_t b = 0; b < n_limb_batches; ++b) if (0 < batchRows[b]) {
     int32_t orderA = limb_batches[b].first, algnM = (batchRows[b] + alignmentK) & (~alignmentK);
@@ -350,12 +326,12 @@ template <class matrix_t> static inline void herk_batch_dispatcher(const hyacinH
       internal::int8::quantize_limbs(stream, rows, N, orderA, &A[rowsA], lda, vexp, &W[rowsW], algnM);
       rowsW += rows; i = i_end; while (i < batches && segmentsU[i] != b) { ++i; }
     }
-    i8herk_limbs<Complex>(stream, mempool, cublasH, rowsW, N, orderA, W, algnM, beta, orderC, C, (FILE*)handle->logger); beta = 1;
+    i8herk_limbs<Complex>(stream, mempool, intblas, rowsW, N, orderA, W, algnM, beta, orderC, C, (FILE*)handle->logger); beta = 1;
     CUDA_CHECK(cudaFreeAsync(W, stream));
   }
 
   if (algo == 'C' && 0 < ceil_batch_rows) {
-    int32_t orderA = ceil_batch.first, algnM = ceil_batch.second; std::div_t flushes = std::div(ceil_batch_rows, algnM);
+    int32_t orderA = ceil_order, algnM = ceil_rows; std::div_t flushes = std::div(ceil_batch_rows, algnM);
     int32_t crtLastM = 0 < flushes.rem ? ((flushes.rem + alignmentK) & (~alignmentK)) : algnM, flushes_count = flushes.quot - int32_t(flushes.rem == 0);
     uint64_t strideA = uint64_t(algnM) * uint64_t(N), a_len = uint64_t(algnM) * uint64_t(algnN - N);
     if constexpr(Complex) { a_len += strideA * uint64_t(orderA * 2 + std::max(orderA - U8CRT2M::len_2m_moduli, 0)); } else { a_len += strideA * uint64_t(orderA); }
@@ -368,17 +344,17 @@ template <class matrix_t> static inline void herk_batch_dispatcher(const hyacinH
       if (algnM < (rowsW + rows)) {
         int32_t seg1 = algnM - rowsW, seg2 = rows - seg1;
         if (0 < seg1) { internal::int8::quantize_crt(stream, seg1, N, orderA, &A[rowsA], lda, vexp, &W[rowsW], algnM); }
-        i8herk_crt<Complex>(stream, mempool, cublasH, algnM, N, orderA, W, algnM, beta, orderC, C, (FILE*)handle->logger); beta = 1; --flushes_count;
+        i8herk_crt<Complex>(stream, mempool, intblas, algnM, N, orderA, W, algnM, beta, orderC, C, (FILE*)handle->logger); beta = 1; --flushes_count;
         while (algnM < seg2) {
           internal::int8::quantize_crt(stream, algnM, N, orderA, &A[rowsA + seg1], lda, vexp, W, algnM);
-          i8herk_crt<Complex>(stream, mempool, cublasH, algnM, N, orderA, W, algnM, beta, orderC, C, (FILE*)handle->logger); beta = 1; --flushes_count;
+          i8herk_crt<Complex>(stream, mempool, intblas, algnM, N, orderA, W, algnM, beta, orderC, C, (FILE*)handle->logger); beta = 1; --flushes_count;
           seg1 += algnM; seg2 -= algnM;
         }
         if (0 < seg2) { internal::int8::quantize_crt(stream, seg2, N, orderA, &A[rowsA + seg1], lda, vexp, W, flushes_count ? algnM : crtLastM); } rowsW = seg2;
       } else { internal::int8::quantize_crt(stream, rows, N, orderA, &A[rowsA], lda, vexp, &W[rowsW], flushes_count ? algnM : crtLastM); rowsW += rows; }
       i = i_end; while (i < batches && segmentsU[i] != n_limb_batches) { ++i; }
     }
-    if (0 < rowsW) { i8herk_crt<Complex>(stream, mempool, cublasH, rowsW, N, orderA, W, flushes_count ? algnM : crtLastM, beta, orderC, C, (FILE*)handle->logger); beta = 1; }
+    if (0 < rowsW) { i8herk_crt<Complex>(stream, mempool, intblas, rowsW, N, orderA, W, flushes_count ? algnM : crtLastM, beta, orderC, C, (FILE*)handle->logger); beta = 1; }
     CUDA_CHECK(cudaFreeAsync(W, stream));
   }
 }
