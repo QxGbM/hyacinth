@@ -1,30 +1,8 @@
 cmake_minimum_required (VERSION 3.18)
 
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_STANDARD 17)
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
+project(hyacin LANGUAGES CXX)
 option(USE_NCCL "Enable NCCL backend" ON)
-
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
-endif()
-
-project("hyacin" LANGUAGES CXX)
-unset(ENV{CUDAHOSTCXX})
-set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}")
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES "80;86;89;90a;100a;103a;120a;121a")
-  message(STATUS "CMAKE_CUDA_ARCHITECTURES not specified; defaulting to ${CMAKE_CUDA_ARCHITECTURES}")
-endif()
-enable_language(CUDA)
-if(NOT CMAKE_CUDA_HOST_COMPILER STREQUAL CMAKE_CXX_COMPILER)
-  message(FATAL_ERROR "The C++ and CUDA host compilers must match. Configure a fresh build directory with CMAKE_CXX_COMPILER.")
-endif()
-
-enable_language(CUDA)
-find_package(CUDAToolkit REQUIRED)
+include(intblas/cmake/HyacinCUDA.cmake)
 
 set(CPP_SOURCES
   src/gram_id.cpp
@@ -55,23 +33,12 @@ set(CU_SOURCES
   src/quantize_limbs.cu
 )
 
-set(cxx_warning_options)
-if(CMAKE_CXX_COMPILER_ID STREQUAL "NVHPC")
-  set(cxx_warning_options -Minform=warn -Werror -Wfatal-errors)
-elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
-  set(cxx_warning_options -Wall -Wextra -Werror -Wfatal-errors)
-endif()
-set(cuda_warning_options -Werror=all-warnings)
-if(cxx_warning_options)
-  list(JOIN cxx_warning_options "," cuda_host_warning_options)
-  list(APPEND cuda_warning_options "-Xcompiler=${cuda_host_warning_options}")
-endif()
-set_source_files_properties(${CPP_SOURCES} PROPERTIES COMPILE_OPTIONS "${cxx_warning_options}")
-set_source_files_properties(${CU_SOURCES} PROPERTIES COMPILE_OPTIONS "${cuda_warning_options}")
-
 add_library(hyacin SHARED ${CPP_SOURCES} ${CU_SOURCES})
-target_include_directories(hyacin PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_PREFIX}/include>)
+hyacin_enable_warnings(hyacin)
+target_include_directories(hyacin
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+         $<INSTALL_INTERFACE:include>)
 target_link_libraries(hyacin PUBLIC CUDA::cudart CUDA::cublas CUDA::cusolver)
 
 if(USE_NCCL)
@@ -91,6 +58,12 @@ else()
   target_compile_definitions(hyacin PUBLIC "HYACIN_BUILD_NO_NCCL")
 endif()
 
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+  include(CTest)
+endif()
+add_subdirectory(intblas)
+add_dependencies(hyacin hyacin-intblas)
+
 message(STATUS "Will install to: ${CMAKE_INSTALL_PREFIX}")
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/include/hyacin.h DESTINATION include)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" DESTINATION share/licenses/hyacin)
@@ -103,9 +76,6 @@ configure_package_config_file("${CMAKE_CURRENT_SOURCE_DIR}/HyacinConfig.cmake.in
   INSTALL_DESTINATION lib/cmake)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/HyacinConfig.cmake DESTINATION lib/cmake)
 
-if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
-  include(CTest)
-  if(BUILD_TESTING)
-    add_subdirectory(tests)
-  endif()
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND BUILD_TESTING)
+  add_subdirectory(tests)
 endif()

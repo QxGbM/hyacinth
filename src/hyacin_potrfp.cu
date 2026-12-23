@@ -1,5 +1,6 @@
 
-#include <internal.hpp>
+#include "internal.hpp"
+#include "device.cuh"
 #include <cub/cub.cuh>
 #include <cooperative_groups.h>
 

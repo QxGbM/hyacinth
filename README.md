@@ -17,9 +17,12 @@ can then form the compact left factor with a matrix multiplication.
 
 ## Build and install
 
-You need a C++17 compiler, CMake 3.18 or newer, and a CUDA toolkit with cuBLAS and
-cuSOLVER. NCCL is enabled by default. The CUDA compiler must support the GPU
-architectures selected for the build.
+Hyacin builds [IntBLAS](intblas/README.md) alongside the main library.
+You need a C++17 compiler, CMake 3.18 or newer, the CUDA Toolkit with cuBLAS
+and cuSOLVER, and the [installed CUTLASS CMake package](intblas/README.md#build-and-test).
+If CMake cannot locate CUTLASS, pass `-DNvidiaCutlass_DIR=/path/to/NvidiaCutlass`
+using the directory containing `NvidiaCutlassConfig.cmake`. NCCL is optional
+and enabled by default.
 
 ```bash
 git clone https://github.com/QxGbM/hyacinth.git
@@ -35,11 +38,15 @@ cmake --install build
 ```
 
 To build for a specific GPU architecture, pass `-DCMAKE_CUDA_ARCHITECTURES=86`,
-for example. This also avoids compiling for architectures you do not use.
+for example. On the first configure, CMake uses this option first, followed
+by the `CUDAARCHS` and `CUDAARCH` environment variables, then the project
+defaults. The selection is cached. The C++ compiler also hosts CUDA compilation.
 For a single-GPU build without NCCL, pass `-DUSE_NCCL=OFF`.
 
-Installation provides the shared library, `hyacin.h`, and the CMake package.
-Link your application through the exported target:
+Installation provides `libhyacin.so` and `libhyacin-intblas.so`, their public
+headers `hyacin.h` and `hyacin_intblas.h`, and the CMake targets
+`Hyacin::hyacin` and `Hyacin::IntBLAS`. CUTLASS is needed only at build time.
+Link the targets your application uses.
 
 ```cmake
 cmake_minimum_required(VERSION 3.18)

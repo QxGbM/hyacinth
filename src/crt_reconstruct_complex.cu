@@ -1,6 +1,7 @@
 
-#include <internal.hpp>
-#include <crt_constants.hpp>
+#include "internal.hpp"
+#include "device.cuh"
+#include "crt_constants.hpp"
 
 template <int64_t x> static __device__ __forceinline__ int64_t i32_i64_prod(int32_t y) noexcept { return x * int64_t(y); }
 template <int32_t orderX, int32_t x, int32_t orderA> static __device__ __forceinline__ void add_pd(uint64_t (&a)[orderA], uint32_t i) noexcept {

@@ -1,6 +1,6 @@
 
 #include <hyacin.h>
-#include <internal.hpp>
+#include "internal.hpp"
 #include <cub/cub.cuh>
 #include <limits>
 

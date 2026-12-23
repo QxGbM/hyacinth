@@ -1,6 +1,7 @@
 
-#include <internal.hpp>
-#include <crt_constants.hpp>
+#include "internal.hpp"
+#include "device.cuh"
+#include "crt_constants.hpp"
 
 template<int32_t orderX, int32_t x>
 static __device__ __forceinline__ void accumulate_modular(uchar4& a, const uint32_t* X, int64_t strideX) noexcept {

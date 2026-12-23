@@ -1,6 +1,6 @@
 
 #include <hyacin.h>
-#include <internal.hpp>
+#include "internal.hpp"
 #include <algorithm>
 #include <limits>
 #include <cstdio>

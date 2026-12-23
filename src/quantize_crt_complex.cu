@@ -1,6 +1,7 @@
 
-#include <internal.hpp>
-#include <crt_constants.hpp>
+#include "internal.hpp"
+#include "device.cuh"
+#include "crt_constants.hpp"
 #include <limits>
 
 constexpr int32_t int_max = std::numeric_limits<int32_t>::max();

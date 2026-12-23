@@ -1,7 +1,7 @@
 
 #include <hyacin.h>
-#include <internal.hpp>
-#include <crt_constants.hpp>
+#include "internal.hpp"
+#include "crt_constants.hpp"
 #include <vector>
 #include <algorithm>
 #include <string>

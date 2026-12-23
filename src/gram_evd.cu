@@ -1,6 +1,6 @@
 
 #include <hyacin.h>
-#include <internal.hpp>
+#include "internal.hpp"
 #include <cooperative_groups.h>
 #include <cub/cub.cuh>
 #include <algorithm>

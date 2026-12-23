@@ -5,7 +5,8 @@ extern "C" void hyacinAllReduce1Drow(const hyacinHandle_t*, int32_t, int32_t, ui
 extern "C" void hyacinAllReduceVExp(const hyacinHandle_t*, uint64_t, int32_t*) {}
 #else
 
-#include <internal.hpp>
+#include "internal.hpp"
+#include "device.cuh"
 #include <cstdio>
 #ifndef NDEBUG
 #define NCCL_CHECK(call) do { ncclResult_t err = (call); assert(err == ncclSuccess); } while(0)

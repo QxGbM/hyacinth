@@ -71,6 +71,49 @@ Dividing the API argument by `sqrt(2)` changed the quantization resolution at
 five of the seven tolerances. Check the returned subspace against the original
 matrix and record both intermediate and final ranks.
 
+## INT8 Gram kernel comparison
+
+The [standalone benchmark](intblas/benchmarks/bench_syrk.cu) compares CUTLASS RankK
+against the 512-column cuBLAS loop from [hyacin_herk.cpp](src/hyacin_herk.cpp).
+Production still uses cuBLAS. Earlier cuBLASLt probes found no triangular
+I8I32 dispatch on this GPU, and the CUDA Tile variants were slower than cuBLAS.
+
+For column-major signed INT8 A, RankK reads Aᵀ as row-major and writes the
+upper triangle of AᵀA in column-major INT32. Use integer epilogue arithmetic
+to preserve odd values above 2²⁴. In CUTLASS revision `12e371ab`, the host
+wrapper requires `SplitKSerial=true` to accept multiple batches. Runtime
+mode `kBatched` still processes the full reduction independently for each
+batch. All three shapes use three stages and emitted IMMA and LDGSTS
+instructions without register spills.
+
+### Reproduce on an RTX A5000
+
+We used NVHPC 26.11, CUDA 13.4 and CUTLASS `v4.9.0-10-g12e371ab`.
+
+Follow the [hyacin-intblas build instructions](intblas/README.md), then run
+
+```bash
+build/intblas/bench_syrk 65536 2048 4 40
+```
+
+Arguments are M, N, batch count and timed rounds. Each run checks every
+upper-triangle entry against cuBLAS, including a diagonal value of 16,777,217
+when M exceeds 1,024. The opposite triangle is unrestricted. CUDA events
+measure the full batch after three warmups with rotating method order.
+Initialization, transfers and validation are excluded.
+
+| Batches | Rounds | cuBLAS 512 | RankK 128×64×128 | RankK 256×128×64 | RankK 128×128×64 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 24 | 2.804 ms | 2.314 ms | 3.104 ms | 2.390 ms |
+| 4 | 40 | 9.733 ms | 12.725 ms | 8.264 ms | 7.530 ms |
+| 4 (repeat) | 40 | 9.933 ms | 12.819 ms | 8.486 ms | 7.768 ms |
+| 8 | 24 | 18.635 ms | 28.289 ms | 16.706 ms | 15.695 ms |
+
+All medians above use M = 65,536 and N = 2,048. All shapes matched exactly,
+including a separate M = 1,024, N = 576, three-batch panel remainder test.
+Try 128×128×64 first for multiple batches. Check shorter reductions and
+end-to-end fit time before changing production dispatch.
+
 ## Open experiments
 
 ### Calibrate the limb versus CRT selector offline
@@ -100,8 +143,11 @@ measurements do not establish a new universal default.
   held-out results, preserve range checks and use the existing heuristic
   for unknown configurations. Keep Python out of the runtime.
 
-### Fuse INT8 MMA with accumulation using CUDA Tile
+### Investigate software pipelining before fusing INT8 MMA with accumulation
 
+- [ ] Profile the three-stage RankK loop against cuBLAS. Check overlap of
+  loads with MMA work, barrier stalls and Tensor Core utilization. Compare
+  useful triangle work with the extra entries computed in diagonal panels.
 - [ ] Profile the INT32 scratch buffer `W` written by cuBLAS and reread by
   the accumulation kernels in [hyacin_herk.cpp](src/hyacin_herk.cpp).
   Measure DRAM traffic, launches and time per stage before choosing tiles.
@@ -110,10 +156,6 @@ measurements do not establish a new universal default.
   products modulo the corresponding modulus before storing. Then try
   `gemm_accum_diag` and [limbs_diag.cu](src/limbs_diag.cu) with exact shifts
   and carries. Leave cross terms and complex rotations for separate changes.
-- [ ] Isolate the prototype in an optional CUDA C++20 target with
-  `-enable-tile`. Check signed INT8 to INT32 MMA code generation on SM 86
-  first. Keep the C++17 cuBLAS path available. See NVIDIA's
-  [CUDA 13.4 Tile compilation guide](https://docs.nvidia.com/cuda/archive/13.4.2/cuda-compiler-driver-nvcc/tile-compilation-in-cuda.html).
 - [ ] Compare integer outputs exactly before reconstruction. Exercise
   signed extrema, padding, partial tiles, initial versus accumulated writes
   and reduction lengths just below, at and above each overflow guard.
