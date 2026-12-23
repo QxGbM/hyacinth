@@ -61,6 +61,9 @@ int main(void) {
   CUDA(cudaMemsetAsync(c, 0x55, sizeof(result), stream));
   BLAS(hyacin_intblas_f16_i32_gemm(&h, N, 96, K, x, LD, SA, x, LD, 0, c, LDC, SC, B));
   verify(stream, c, 96, B, 0);
+  CUDA(cudaMemsetAsync(c, 0x55, sizeof(result), stream));
+  BLAS(hyacin_intblas_f16_i32_gemm(&h, N, N, K, x, LD, SA, x, LD, 0, c, LDC, SC, B));
+  verify(stream, c, N, B, 0);
   for (int count = 1; count <= B; count += 2) {
     CUDA(cudaMemsetAsync(c, 0x55, sizeof(result), stream));
     BLAS(hyacin_intblas_i8_i32_upper_syrk(&h, N, K, a, LD, SA, c, LDC, SC, count));
@@ -73,7 +76,7 @@ int main(void) {
   BLAS(hyacin_intblas_f16_i32_upper_syrk(&h, N, K, x, LD, SA, c, LDC, SC, B));
   verify(stream, c, N, B, 1);
   CHECK(hyacin_intblas_i8_i32_upper_syrk(&h, N, K, a, LD, SA, c, LDC, 0, B) == CUBLAS_STATUS_INVALID_VALUE);
-  CHECK(hyacin_intblas_f16_i32_upper_syrk(&h, N, K/2, x, LD, SA, c, LDC, SC, B) == CUBLAS_STATUS_NOT_SUPPORTED);
+  CHECK(hyacin_intblas_f16_i32_upper_syrk(&h, N, 32, x, LD, SA, c, LDC, SC, B) == CUBLAS_STATUS_NOT_SUPPORTED);
   BLAS(cublasSetStream(blas, NULL));
   CHECK(hyacin_intblas_i8_i32_upper_syrk(&h, N, K, a, LD, SA, c, LDC, SC, B) == CUBLAS_STATUS_INVALID_VALUE);
   BLAS(hyacin_intblas_init(&h, blas));

@@ -102,10 +102,51 @@ static bool run(cublasHandle_t blas, int m, int n, int k) {
   return ok;
 }
 
+// The first 64 products sum to +/-2^24. The next tile adds one unit
+// that would be lost if the FP32 accumulator survived across tiles.
+static bool check_wide(const hyacin_intblas_handle_t &h, int n, int k, int offset) {
+  const int ld = k + 8, ldc = n + 4;
+  std::vector<Half> input(offset + n * ld, Half(0));
+  for (int j = 0; j < n; ++j) {
+    for (int i = 0; i < k; ++i) {
+      int value = i < 64 ? 512 : int(i == 64) + 2 * int(i == 128);
+      input[offset + j * ld + i] = Half(j % 2 ? -value : value);
+    }
+  }
+  auto a = alloc<Half>(input.size());
+  auto c = alloc<int32_t>(ldc * n);
+  check(cudaMemcpy(a, input.data(), input.size() * sizeof(Half), cudaMemcpyHostToDevice));
+  std::vector<int32_t> result(ldc * n);
+  int bad = 0;
+  for (bool upper : {false, true}) {
+    check(cudaMemset(c, 0x55, result.size() * sizeof(int32_t)));
+    if (upper)
+      check(hyacin_intblas_f16_i32_upper_syrk(&h, n, k, a + offset, ld, 0, c, ldc, 0, 1));
+    else
+      check(hyacin_intblas_f16_i32_gemm(&h, n, n, k, a + offset, ld, 0, a + offset, ld, 0, c, ldc, 0, 1));
+    check(cudaMemcpy(result.data(), c, result.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    const int dot = (1 << 24) + int(k > 64) + 4 * int(k > 128);
+    for (int j = 0; j < n; ++j) {
+      for (int i = 0; i < (upper ? j + 1 : n); ++i)
+        bad += result[j * ldc + i] != ((i + j) % 2 ? -dot : dot);
+      for (int i = n; i < ldc; ++i)
+        bad += result[j * ldc + i] != 0x55555555;
+    }
+  }
+  check(cudaFree(c));
+  check(cudaFree(a));
+  std::printf("wide FP16 N=%d K=%d offset=%d mismatches=%d\n", n, k, offset, bad);
+  return bad == 0;
+}
+
 int main() {
   cublasHandle_t blas;
   check(cublasCreate(&blas));
   bool ok = run(blas, 256, 384, 8192) && run(blas, 128, 256, 65536) && run(blas, 8192, 8192, 8192);
+  hyacin_intblas_handle_t h{};
+  check(hyacin_intblas_init(&h, blas));
+  ok = check_wide(h, 128, 64, 0) && check_wide(h, 256, 192, 0) && check_wide(h, 4224, 128, 0) &&
+       check_wide(h, 96, 128, 0) && check_wide(h, 128, 128, 1) && ok;
   check(cublasDestroy(blas));
   return ok ? 0 : 1;
 }

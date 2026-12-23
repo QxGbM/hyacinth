@@ -34,8 +34,7 @@ workspace-free CUTLASS RankK launch in `kBatched` mode. It uses 128×64×128
 for one matrix and 128×128×64 for multiple matrices. Other cases use the
 blocked cuBLAS path subject to cuBLAS layout constraints.
 
-The public FP16 paths use the CuTe device kernel for both GEMM and upper
-SYRK. The host split-K implementation remains a test reference.
+FP16 GEMM and upper SYRK share the [two-stage CuTe implementation](#fp16-gemm-with-int32-accumulation).
 
 ## Build and test
 
@@ -141,10 +140,24 @@ rounds per method. All required INT32 entries matched exactly.
 
 ## FP16 GEMM with INT32 accumulation
 
-[check_f16i32_gemm](tests/check_f16i32_gemm.cu) compares CUTLASS serial
-split-K and the CuTe `f16_i32_gemm_kernel` with an integer cuBLAS reference. Inputs
-are signed INT8 values represented exactly in FP16. Each 256-term segment
-has absolute sum bounded by 256 × 128² = 2²², so its integer partial sum
-fits exactly in FP32. Each partial is converted to INT32 before accumulation
-across segments. The test checks all entries, including a dot product of
-2²⁴ + 1 that would lose a unit if converted only after the full reduction.
+Both operations accept integer-valued FP16 inputs in `[-512, 512]`.
+M and N must be multiples of 32 and K a multiple of 64. Each 64-term
+partial sum is exact in FP32 because 64 × 512² = 2²⁴. The kernel converts
+each partial to INT32 before adding it to the running total. Callers must
+keep the running and final sums within signed INT32. At the maximum input
+magnitude, 8128 is the largest multiple of 64 safe for arbitrary signs.
+
+On SM80 or newer, the two-stage CuTe kernel overlaps asynchronous loads
+with tensor operations. It requires 16-byte aligned input pointers, leading
+dimensions and batch strides (eight FP16 elements), M divisible by 128,
+and N divisible by 64. The initial A5000 heuristic uses 128×128×64 tiles
+when both output dimensions exceed 4096 and N is divisible by 128.
+Otherwise it uses 128×64×64 tiles. For supported layouts that do not
+meet the staging requirements, a 32×32 warp kernel loads operands directly
+and uses the same 64-term conversion interval.
+
+[check_f16i32_gemm](tests/check_f16i32_gemm.cu) compares the public GEMM
+and a serial split-K reference against integer cuBLAS on signed INT8
+inputs. Separate GEMM and upper SYRK cases exercise the wider input range,
+including a dot product of 2²⁴ + 1 that would lose a unit if converted
+only after the full reduction.

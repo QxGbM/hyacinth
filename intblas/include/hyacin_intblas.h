@@ -39,9 +39,9 @@ cublasStatus_t hyacin_intblas_i8_i32_upper_syrk(
     const int8_t *a, int32_t lda, int64_t stride_a,
     int32_t *c, int32_t ldc, int64_t stride_c, int32_t batch_count);
 
-/* FP16 buffers contain exactly represented signed INT8 values. The void
+/* FP16 buffers contain integers in [-512, 512]. The void
  * pointers allow C callers without a CUDA half type. M,N must be multiples
- * of 32 and K a multiple of 256. Accumulate across segments in INT32. */
+ * of 32 and K a multiple of 64. Accumulate across segments in INT32. */
 cublasStatus_t hyacin_intblas_f16_i32_gemm(
     const hyacin_intblas_handle_t *handle, int32_t m, int32_t n, int32_t k,
     const void *a, int32_t lda, int64_t stride_a,

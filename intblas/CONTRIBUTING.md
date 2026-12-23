@@ -1,5 +1,32 @@
 # IntBLAS tuning backlog
 
+## Two-stage FP16 GEMM and upper SYRK
+
+The [SM80-family CuTe kernels](src/f16.cu) were measured on an NVIDIA
+RTX A5000 (Ampere, compiled for `sm_86`). Both CTA shapes convert FP32
+partials to INT32 every 64 terms. This keeps integer inputs up to ±512
+exact within each partial and allows wider limbs in Ozaki schemes.
+
+| M = N = K | CTA M × N × K | GEMM TFLOP/s | Upper SYRK TFLOP/s |
+|---:|---:|---:|---:|
+| 2048 | 128 × 64 × 64 | 67.38 | 51.81 |
+| 4096 | 128 × 64 × 64 | 53.09 | 51.16 |
+| 8192 | 128 × 128 × 64 | 54.20 | 52.97 |
+
+These are effective rates for one tightly packed matrix per call. Count
+`2MNK` operations for GEMM and `N(N+1)K` for upper SYRK, excluding any
+extra work below the diagonal. The benchmark alternated call order and
+used median CUDA event times after two warm-up rounds, with 20 measured
+rounds at 2048 and 4096 and 10 at 8192. Inputs were integers in
+[-127, 127] stored in FP16. All required entries matched cuBLAS INT8
+GEMM with INT32 accumulation exactly.
+
+- [ ] Repeat on SM120 with the same shapes and conversion interval.
+  Compare each rate with its A5000 baseline and record registers per
+  thread and resident CTAs per SM. On the A5000, the rectangular kernel
+  used 124 registers per thread and 48 KiB of shared memory per CTA,
+  allowing two CTAs per SM.
+
 ## Host-side K segmentation for CUTLASS RankK
 
 - [ ] Evaluate splitting long INT8 upper SYRK reductions into multiple
