@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <cstdio>
 
-constexpr int32_t alignmentN = 63, alignmentK = 127;
+constexpr int32_t alignmentN = 127, alignmentK = 127;
 
 // Return the quantization order, upper u for the batch scan, and rows per product.
 static inline std::tuple<int32_t, int32_t, int32_t> gram_algorithm(
@@ -18,7 +18,9 @@ static inline std::tuple<int32_t, int32_t, int32_t> gram_algorithm(
   constexpr int32_t limbs_u_list[]{7, 14, 22, 30, 38, 46, 54, 62, 70, 78, 86, 94};
   u = std::max(0, u);
   K = (std::max(1, K) + alignmentK) & ~alignmentK;
-  segmentK = alignmentK < segmentK ? std::min(segmentK, K) : K;
+  // Keep a user-supplied CRT target within its row budget and aligned
+  // before computing the modulus order and any larger flush size.
+  segmentK = segmentK > alignmentK ? (std::min(segmentK, K) & ~alignmentK) : K;
 
   const auto limb = std::lower_bound(std::begin(limbs_u_list), std::end(limbs_u_list), u);
   const int32_t orderA_limbs = 1 + int32_t(limb - limbs_u_list);

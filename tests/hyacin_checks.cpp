@@ -57,8 +57,8 @@ struct Buffer {
 void check_gram_selector() {
   Handle handle;
   auto& h = handle.value;
-  auto run = [&](int complex, int rows, const std::vector<int>& widths, char algorithm, const std::vector<int>& expected_orders) {
-    const int batches = int(widths.size()), m = rows * batches, n = 3;
+  auto run = [&](int complex, int rows, const std::vector<int>& widths, char algorithm, const std::vector<int>& expected_orders, int n = 3) {
+    const int batches = int(widths.size()), m = rows * batches;
     const auto type = complex ? HYACIN_F64_COMPLEX : HYACIN_F64;
     const int u = 30 - complex;
     h.StrideBatchPerfPenalty = complex ? 2.5 : 1.3;
@@ -110,6 +110,9 @@ void check_gram_selector() {
     require(packed == reference, "Gram promotion changed the packed result");
   };
   for (int complex : {0, 1}) {
+    // Exercise a partial second 128-column tile and an unaligned CRT target.
+    h.TCGemmTargetK = 192;
+    run(complex, 512, {30, 30, 30, 30}, 'A', {}, 129);
     h.TCGemmTargetK = 8192;
     run(complex, 4096, {30, 15, 20, 30}, 'A', {3});        // Exactly at the threshold.
     run(complex, 2048, {30, 5, 10, 15, 20, 30}, 'A', {3}); // Orders 1 and 2 join 3.

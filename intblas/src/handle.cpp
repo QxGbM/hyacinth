@@ -26,6 +26,11 @@ cublasStatus_t validate(const Handle *h, int m, int n, int k,
       lda < k || ldb < k || ldc < m || sa < 0 || sb < 0 || sc < 0 ||
       (batches > 1 && sc < int64_t(n - 1) * ldc + m))
     return CUBLAS_STATUS_INVALID_VALUE;
+  // Pointers are aligned in bytes. Dimensions and strides count elements.
+  if (reinterpret_cast<uintptr_t>(a) % 128 || reinterpret_cast<uintptr_t>(b) % 128 ||
+      reinterpret_cast<uintptr_t>(c) % 128 || m % 128 || n % 128 || k % 128 ||
+      lda % 128 || ldb % 128 || ldc % 128 || sa % 128 || sb % 128 || sc % 128)
+    return CUBLAS_STATUS_NOT_SUPPORTED;
   int device;
   if (cudaGetDevice(&device) != cudaSuccess || device != h->device_id)
     return CUBLAS_STATUS_NOT_INITIALIZED;

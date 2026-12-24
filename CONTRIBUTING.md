@@ -75,9 +75,10 @@ matrix and record both intermediate and final ranks.
 
 The [standalone benchmark](intblas/benchmarks/bench_syrk.cu) compares CUTLASS RankK
 against the original 512-column cuBLAS loop. [Hyacin](src/hyacin_herk.cpp)
-now routes strided batches through [IntBLAS](intblas/src/i8.cu). Aligned
-SM86 upper products use RankK. Other upper products retain the blocked
-cuBLAS fallback, and complex cross-panel products use full GEMM.
+now routes strided batches through [IntBLAS](intblas/src/i8_syrk.cu). On SM80 and
+newer, one selector uses the SM count to choose direct RankK or CuTe
+with optional [parallel split-K](intblas/README.md#benchmark-only-split-k-selection).
+Complex cross-panel products use [full GEMM](intblas/src/i8_gemm.cu).
 Earlier cuBLASLt probes found no triangular
 I8I32 dispatch on this GPU, and the CUDA Tile variants were slower than cuBLAS.
 

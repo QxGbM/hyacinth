@@ -1,6 +1,6 @@
-#include "cute_syrk.hpp"
-#include <hyacin_intblas.h>
-#include "rankk.cuh"
+#include "internal.hpp"
+#include "full_rank.cuh"
+#include "syrk_plan.hpp"
 #include <functional>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -58,6 +58,7 @@ using cutlass::gemm::GemmUniversalMode;
 struct Method {
   const char *name;
   std::function<void()> run;
+  int64_t products; // output dot products per batch, including redundant work
   std::vector<float> times;
 };
 
@@ -78,9 +79,12 @@ int main(int argc, char **argv) try {
   const int n = argc > 2 ? std::stoi(argv[2]) : 2048;
   const int batches = argc > 3 ? std::stoi(argv[3]) : 4;
   const int rounds = argc > 4 ? std::stoi(argv[4]) : 24;
-  if (argc > 5 || m <= 0 || m % 128 || m > 130944 || n <= 0 || n % 64 || n > 32768 || batches < 1 ||
+  const int tile = argc == 7 ? std::stoi(argv[5]) : 0;
+  const int splits = argc == 7 ? std::stoi(argv[6]) : 1;
+  if ((argc > 5 && argc != 7) || (argc == 7 && tile != 64 && tile != 128) ||
+      splits < 1 || splits > m / 64 || batches > 65535 / splits || m <= 0 || m % 128 || m > 130944 || n <= 0 || n % 128 || n > 32768 || batches < 1 ||
       batches > 65535 || rounds < 1 || rounds > 1000) {
-    std::fprintf(stderr, "usage: rankk [M (128-aligned <=130944) N (64-aligned <=32768) batches rounds]\n");
+    std::fprintf(stderr, "usage: bench_syrk [M (128-aligned <=130944) N (128-aligned <=32768) batches rounds [tile(64|128) splits]]\n");
     return 2;
   }
   const int64_t sa = int64_t(m) * n, sc = int64_t(n) * n;
@@ -117,16 +121,34 @@ int main(int argc, char **argv) try {
   prepare(small, p, scratch[0]);
   prepare(large, p, scratch[1]);
   prepare(square, p, scratch[2]);
-  std::vector<Method> methods{{"cuBLAS-512", [&] { p.blocked(); }},
-                              {"RankK-128x64x128", [&] { check(small.run()); }},
-                              {"RankK-256x128x64", [&] { check(large.run()); }},
-                              {"RankK-128x128x64", [&] { check(square.run()); }},
-                              {"CuTe-no-workspace", [&] {
-                                 check(hyacin::intblas::benchmark::cute_syrk(h.stream, n, m, p.a, m, sa, p.out, n, sc, batches));
-                               }},
+  // Column-major RankK uses a transposed lower-triangle mainloop.
+  // Each active CTA computes a full tile, even at a padded row boundary.
+  auto rank_products = [n](int rows, int cols) {
+    int64_t count = 0;
+    for (int row = 0; row < n; row += rows)
+      for (int col = 0; col < n && col < row + rows; col += cols)
+        count += int64_t(rows) * cols;
+    return count;
+  };
+  auto diagonal = [n](int width) { return int64_t(n) * (n + width) / 2; };
+  // cuBLAS panel dimensions are known, its internal MMA padding is opaque.
+  int64_t blocked = 0;
+  for (int end = n; end > 0; end -= 512)
+    blocked += int64_t(end) * std::min(end, 512);
+  const int auto_tile = hyacin::intblas::syrk_plan(n, m, batches, h.sm_count).tile;
+  std::vector<Method> methods{{"cuBLAS-512", [&] { p.blocked(); }, blocked},
+                              {"RankK-128x64x128", [&] { check(small.run()); }, rank_products(128, 64)},
+                              {"RankK-256x128x64", [&] { check(large.run()); }, rank_products(256, 128)},
+                              {"RankK-128x128x64", [&] { check(square.run()); }, rank_products(128, 128)},
                               {"IntBLAS-auto", [&] {
                                  check(hyacin_intblas_i8_i32_upper_syrk(&h, n, m, p.a, m, sa, p.out, n, sc, batches));
-                               }}};
+                               }, diagonal(auto_tile)}};
+  if (tile) {
+    std::printf("Forced tile=%d splits=%d\n", tile, splits);
+    methods.push_back({"CuTe-forced", [&] {
+      check(hyacin::intblas::split_syrk(&h, n, m, p.a, m, sa, p.out, n, sc, batches, tile, splits));
+    }, diagonal(tile)});
+  }
   p.blocked();
   std::vector<int32_t> ref(sc), out(sc);
   for (size_t t = 1; t < methods.size(); ++t) {
@@ -176,8 +198,11 @@ int main(int argc, char **argv) try {
     double ms = (times[(rounds - 1) / 2] + times[rounds / 2]) * 0.5;
     if (!baseline)
       baseline = ms;
-    std::printf("%-22s median %.3f ms [%.3f, %.3f] %.2f useful TOPS %.3fx\n", method.name, ms, times.front(),
-                times.back(), double(m) * n * (n + 1) * batches / ms / 1.e9, baseline / ms);
+    const double scale = 2.0 * m * batches / ms / 1.e9;
+    const int64_t useful = int64_t(n) * (n + 1) / 2;
+    std::printf("%-22s median %.3f ms [%.3f, %.3f] %.2f %s TOPS %.2f useful TOPS %.3fx\n",
+                method.name, ms, times.front(), times.back(), scale * method.products,
+                &method == &methods.front() ? "panel" : "computed", scale * useful, baseline / ms);
   }
   check(cudaEventDestroy(start));
   check(cudaEventDestroy(end));

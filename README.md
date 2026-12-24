@@ -297,7 +297,7 @@ variables; set them before creating the handle. The corresponding fields in
 | `HYACIN_QRCP_TRUNCATE_RANK` | `1` | Enables early rank truncation in the Gram factorization. Set to `0` to retain the full factor for SVD. |
 | `HYACIN_JACOBI_SVD_SWEEPS` | `3` | Jacobi sweep budget where that backend is selected. Set to `0` for bidiagonalization-based SVD; a negative value forces Jacobi with that absolute sweep count. |
 | `HYACIN_GRAM_SEGMENT_K` | `8192` | Reduction segment length used for local exponent scaling. Values of 0 or less use one global exponent per column, as in conventional Ozaki schemes. |
-| `HYACIN_TCGEMM_TARGET_K` | `16384` | Target K for CRT segmentation. Smaller limb groups join the next populated group when available. Values below 128 disable both segmentation and pooling. |
+| `HYACIN_TCGEMM_TARGET_K` | `16384` | Target K for CRT segmentation, rounded down to a multiple of 128 for the product. Smaller limb groups join the next populated group when available. Values below 128 disable both segmentation and pooling. |
 | `HYACIN_STRIDE_BATCH_PERF_PENALTY` | `1.3` | Cost multiplier used by automatic Gram algorithm selection. |
 
 The default TSVD path chooses Gram quantization from the requested tolerance.

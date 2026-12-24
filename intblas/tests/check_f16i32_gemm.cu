@@ -105,7 +105,7 @@ static bool run(cublasHandle_t blas, int m, int n, int k) {
 // The first 64 products sum to +/-2^24. The next tile adds one unit
 // that would be lost if the FP32 accumulator survived across tiles.
 static bool check_wide(const hyacin_intblas_handle_t &h, int n, int k, int offset) {
-  const int ld = k + 8, ldc = n + 4;
+  const int ld = k + 128, ldc = n + 128;
   std::vector<Half> input(offset + n * ld, Half(0));
   for (int j = 0; j < n; ++j) {
     for (int i = 0; i < k; ++i) {
@@ -145,8 +145,7 @@ int main() {
   bool ok = run(blas, 256, 384, 8192) && run(blas, 128, 256, 65536) && run(blas, 8192, 8192, 8192);
   hyacin_intblas_handle_t h{};
   check(hyacin_intblas_init(&h, blas));
-  ok = check_wide(h, 128, 64, 0) && check_wide(h, 256, 192, 0) && check_wide(h, 4224, 128, 0) &&
-       check_wide(h, 96, 128, 0) && check_wide(h, 128, 128, 1) && ok;
+  ok = check_wide(h, 128, 128, 0) && check_wide(h, 256, 256, 64) && check_wide(h, 4224, 128, 0) && ok;
   check(cublasDestroy(blas));
   return ok ? 0 : 1;
 }

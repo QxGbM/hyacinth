@@ -24,15 +24,114 @@ return hyacin_intblas_i8_i32_upper_syrk(
 Hyacin chooses panel layout, overflow-safe reduction chunks and reconstruction.
 For a chunk inside taller panels, keep the original leading dimension and
 pass batch strides in elements. A single matrix uses batch count one.
-The handle caches device ID, SM version and SM count. The current selector
-uses SM version and batch count. SM count is available for future tuning.
 
-INT8 GEMM uses `cublasGemmEx` for one matrix and
-`cublasGemmStridedBatchedEx` for multiple matrices.
-On SM86, aligned INT8 upper SYRK defaults to a
-workspace-free CUTLASS RankK launch in `kBatched` mode. It uses 128×64×128
-for one matrix and 128×128×64 for multiple matrices. Other cases use the
-blocked cuBLAS path subject to cuBLAS layout constraints.
+## Input dimensions and layout
+
+Use column-major device buffers. GEMM overwrites C with AᵀB. Upper SYRK
+overwrites the upper triangle of C with AᵀA, including the diagonal.
+Allocate the full output. The lower triangle may also be written.
+
+| Argument | GEMM | Upper SYRK |
+| --- | --- | --- |
+| A | K × M, lda ≥ K | K × N, lda ≥ K |
+| B | K × N, ldb ≥ K | Same input as A |
+| C (INT32) | M × N, ldc ≥ M | N × N, ldc ≥ N |
+| Dimensions and leading dimensions | Positive multiples of 128 | Positive multiples of 128 |
+| Batch count | Positive integer | Positive integer |
+
+- Align every matrix pointer to **128 bytes**, including pointers into
+  panels. Leading dimensions and batch strides count **elements** of
+  the corresponding buffer. Every stride must be a nonnegative multiple
+  of 128. Batch counts need no alignment.
+- For one product use zero strides. A zero input stride broadcasts that
+  input. With multiple batches, the output stride must cover at least
+  `(N - 1) * ldc + M` elements (replace M with N for SYRK). Keep outputs
+  disjoint from one another and from all inputs.
+- [Validation](src/handle.cpp) rejects invalid sizes, null matrix pointers,
+  short leading dimensions, negative strides and insufficient output
+  strides with `CUBLAS_STATUS_INVALID_VALUE`. Otherwise valid calls that
+  violate alignment return `CUBLAS_STATUS_NOT_SUPPORTED` before launch.
+  Hyacin pads its internal K and N, so callers of Hyacin can pass logical
+  sizes. Direct IntBLAS callers supply aligned buffers and dimensions.
+- INT8 SYRK and both FP16 operations require SM80 or newer. INT8 SYRK
+  requires N / 64 ≤ 65535. For FP16, N divided by the selected
+  CTA column width (64 or 128) must be ≤ 65535. These three operations
+  also require at most 65535 batches.
+
+Keep **all partial and final sums** within signed INT32, including any
+ordering of atomic additions. INT8 accepts signed bytes. FP16 accepts
+integer values from −512 through 512. The caller is responsible for
+choosing a safe K for the input magnitudes. The library does not inspect
+device values for overflow.
+
+## Optimization goals
+
+Prefer the smallest set of tile shapes and pipeline depths that covers
+the workload. Use runtime split counts to expose parallelism on small
+output grids. Keep the custom kernels workspace-free. Add a specialization
+only when it closes a repeatable gap across relevant shapes. Check elapsed
+time in Hyacin before adopting a faster microbenchmark result.
+
+| Operation | Throughput reference at the same dimensions and batch count | Target | Minimum | K range for tuning |
+| --- | --- | ---: | ---: | ---: |
+| INT8 → INT32 GEMM | cuBLAS INT8 × INT8 → INT32 GEMM | 95% | 90% | 128–130944 |
+| FP16 → INT32 GEMM | cuBLAS FP16 × FP16 → FP32 GEMM | 45% | 40% | 128–32640 |
+| Upper SYRK, either input type | IntBLAS GEMM of the same type with M = N | 90% | 80% | Same as the corresponding GEMM |
+
+Evaluate each shape separately. Report the number below the minimum as
+well as the median. The tuning ranges use steps of 128. The API does
+not enforce these upper bounds or guarantee the performance goals. For example,
+K = 32640 requires a smaller magnitude bound than 512 for arbitrary FP16 inputs.
+See [FP16 accumulation](#fp16-gemm-with-int32-accumulation).
+
+Count two operations per multiply-add. For batch count B, GEMM executes
+`2 B M N K` operations. Score SYRK on [computed throughput](#strided-batched-syrk),
+including redundant work in active diagonal tiles. With diagonal width D,
+the ratio is `(N + D) / (2 N) × GEMM time / SYRK time`. Both FP16 tile
+shapes cover full 128-wide diagonal squares. Include any clear and atomic
+reduction time. Track useful throughput separately for Hyacin so extra
+work cannot be mistaken for a shorter runtime.
+
+## INT8 dispatch
+
+On SM80 and newer, [INT8 GEMM](src/i8_gemm.cu) uses one 64×64×64 three-stage CuTe kernel
+for small grids with K up to 130944. Count (M / 128) × (N / 128) × batches
+output tiles. The limit is four tiles through K = 8192 and two above it.
+Use one partition through K = 2048, four below 8192 after that, and sixteen
+from 8192 onward. Split launches clear the output on the handle stream
+and accumulate with INT32 atomics. The thresholds were measured on an RTX 5080.
+Other cases use `cublasGemmEx` for one matrix and
+`cublasGemmStridedBatchedEx` for multiple matrices. INT8 upper SYRK uses
+workspace-free CuTe or CUTLASS RankK on SM80 and newer.
+
+The [SYRK selector](src/syrk_plan.hpp) counts the upper-triangle 128×128 tiles across
+batches. With t = N / 128, there are T = batches × t(t + 1) / 2 active
+tiles. All architectures use the same rule, tuned on an RTX 5080.
+
+- For more than one tile per SM, use a single 128×128×64 RankK
+  specialization. When the grid has fewer than 1.5 tiles per SM and
+  K ≥ 8192, the short second wave can leave SMs idle. In that interval
+  reuse 128×128×64 CuTe with two partitions for K < 16384 and four
+  partitions otherwise.
+- For up to one tile per SM, use [CuTe](src/i8_syrk_cute.cu) with either
+  64×64×64 or 128×128×64 CTAs. Use 64-wide tiles for N = 128, K < 8192,
+  or T ≤ SMs / 12. Also use them through K = 20480 for T ≤ SMs / 6
+  and below K = 16384 for T ≤ SMs / 3. Otherwise use 128-wide tiles.
+- In this small-grid regime, allow splitting from K = 2048 for T ≤ SMs / 12,
+  K = 4096 for the remaining grids with T ≤ SMs / 3, and K = 8192 above that.
+  Count active blocks at the selected width. Target four blocks per SM for
+  64-wide tiles when the block count exceeds SMs / 12 and two otherwise.
+  Cap the partition count at 32 and at K / (16 × tile width). For T ≤ SMs / 16
+  and K ≤ 8192, use K / 512 for the latter cap. One partition skips the clear
+  and stores directly.
+
+The CUTLASS `Sm80` tag selects the kernel implementation. The default
+build compiles it for each target and includes generic `compute_80` PTX
+for driver JIT compilation on newer GPUs. Keep a generic virtual target
+(e.g. `80-virtual`) when customizing the architecture list for portability.
+An `sm_80` cubin alone cannot run on SM90 or SM100. Architecture-specific
+PTX such as `compute_90a` cannot serve as a general fallback either.
+See [NVIDIA's CUDA compatibility guidance](https://docs.nvidia.com/cuda/blackwell-compatibility-guide/index.html#application-compatibility-on-blackwell-architecture).
 
 FP16 GEMM and upper SYRK share the [two-stage CuTe implementation](#fp16-gemm-with-int32-accumulation).
 
@@ -96,42 +195,78 @@ See the [tuning backlog](CONTRIBUTING.md) for the proposed host-side K
 segmentation experiment and A5000 measurements.
 
 [bench_syrk](benchmarks/bench_syrk.cu) compares three preinitialized RankK
-operators, a CuTe kernel and the public dispatch path with the 512-column
-cuBLAS baseline. Public timings include per-call setup. For column-major signed INT8 inputs
+operators and public dispatch with the 512-column cuBLAS baseline. Optional
+arguments add a run of the production CuTe kernel at a chosen tile width
+and split count. Public timings include per-call setup. For signed INT8 inputs
 it checks every upper-triangle INT32 entry of AᵀA, including the diagonal.
 The lower triangle is unrestricted. CTest covers both a partial panel and a
 four-batch full-size case. For performance measurements use more rounds.
 
 ```bash
 build/intblas/bench_syrk 65536 2048 4 40
+# Also time a forced 64×64 tile and 32 parallel K partitions.
+build/intblas/bench_syrk 65536 128 1 40 64 32
 ```
 
-Arguments are M, N, batch count and timed rounds. M must be a multiple of
-128 up to 130944 and N a multiple of 64 up to 32768. Timings exclude setup,
+The first argument M is the reduction length K. The remaining
+arguments are N, batch count and timed rounds. M must be a multiple of
+128 up to 130944 and N a multiple of 128 up to 32768. Timings exclude setup,
 validation and three warmup rounds. The executable reports median GPU time
-and throughput based on the required triangle only.
+and two rates. Computed TOPS counts all MMA products in active CTAs,
+including full diagonal tiles. Useful TOPS counts the required triangle.
+For B batches, reduction length K (argument M) and diagonal width D,
+these counts are B K N (N + D) and B K N (N + 1) operations respectively.
+Subtract B K N (D − 1) for useful work on the padded input. Automatic
+RankK uses D = 128. The benchmark counts whole active tiles separately
+for the 256×128 comparison kernel, including any edge padding. The cuBLAS
+panel rate counts requested GEMM rectangles because internal padding is opaque.
+Split-K partitions share K. Clearing and atomic accumulation contribute time
+but do not increase the MMA operation count.
+
+### Benchmark-only split-K selection
+
+The public INT8 upper SYRK call always selects its own kernel and split
+count. For tuning, the in-tree benchmark accepts an optional tile width
+(64 or 128) and split count (1 through K / 64) for a separate CuTe run.
+N / tile and batches × splits must each be at most 65535.
+
+One partition stores directly. With multiple partitions a kernel clears
+each logical N×N output on the caller's stream, preserving leading-dimension
+padding and batch gaps. A second kernel balances the K / 64 stages across
+partitions and atomically adds their INT32 partials to the output. Each
+partition uses the original leading dimension and batch stride. No
+repacking, extra allocation or change in CRT order is needed. The caller's
+INT32 range requirements still apply. Timings include the clear.
 
 ### Workspace-free device launches
 
+The [IntBLAS epilogue adapter](src/full_rank.cuh) keeps CUTLASS RankK's
+whole-tile triangle test. It passes `FillMode::kNone` only to the output
+iterators, which retain matrix bounds checks. A diagonal CTA therefore
+writes its full square, avoiding the per-element triangular store
+predicates. This relies on the upper SYRK contract permitting writes
+below the diagonal. The CUTLASS headers are unchanged. The three
+preinitialized RankK benchmarks still use stock CUTLASS stores.
+
 CUTLASS 4.9's RankK wrapper requests semaphore storage whenever the batch
 count exceeds one. Its kernel uses those semaphores only for serial split-K
-in `kGemm` mode. [IntBLAS](src/i8.cu) passes the full K to each independent
+in `kGemm` mode. [IntBLAS](src/i8_syrk.cu) passes the full K to each independent
 `kBatched` tile and launches the underlying RankK kernel directly. Recheck
 this assumption and the kernel parameter layout when upgrading CUTLASS.
 The benchmark still allocates the reference operators' workspace before timing.
 
-The [INT8 CuTe experiment](benchmarks/cute_syrk.cu) is linked only into
-the benchmark and graph capture test. It uses a CUTLASS three-stage SM80
-collective with CuTe INT8 MMA, 16-byte asynchronous loads and direct INT32
-stores. It uses 48 KiB of shared memory for 128×128 tiles and 24 KiB for
-64×64 tiles. Both paths skip CTAs below the diagonal. The
-[graph capture test](tests/check_workspace.cpp) checks for exactly one
-kernel node per call with no stream-ordered allocation, clear or free.
+The benchmark and [INT8 SYRK dispatcher](src/i8_syrk.cu) use the same
+[CuTe launcher](src/i8_syrk_cute.cu). The [shared mainloop](src/i8_cute.cuh)
+uses a three-stage SM80 collective with 16-byte asynchronous loads.
+SYRK skips CTAs below the diagonal. The
+[graph capture test](tests/check_workspace.cpp) checks for one kernel
+node on direct calls and two on split calls, with no allocation or free.
 
-Median milliseconds on one RTX A5000 at M = 65,536 and N = 2,048 over 40
+Historical timings with the earlier batch-count selector, in median
+milliseconds on one RTX A5000 at M = 65,536 and N = 2,048 over 40
 rounds per method. All required INT32 entries matched exactly.
 
-| Batches | cuBLAS 512 | CuTe | Preinitialized RankK, best shape | Public direct RankK |
+| Batches | cuBLAS 512 | Original CuTe | Preinitialized RankK, best shape | Public direct RankK |
 | ---: | ---: | ---: | ---: | ---: |
 | 1 | 2.869 | 2.668 | 2.356 | 2.348 |
 | 4 | 10.086 | 9.540 | 7.904 | 7.898 |
@@ -141,20 +276,16 @@ rounds per method. All required INT32 entries matched exactly.
 ## FP16 GEMM with INT32 accumulation
 
 Both operations accept integer-valued FP16 inputs in `[-512, 512]`.
-M and N must be multiples of 32 and K a multiple of 64. Each 64-term
+Each 64-term
 partial sum is exact in FP32 because 64 × 512² = 2²⁴. The kernel converts
 each partial to INT32 before adding it to the running total. Callers must
 keep the running and final sums within signed INT32. At the maximum input
-magnitude, 8128 is the largest multiple of 64 safe for arbitrary signs.
+magnitude, 8064 is the largest multiple of 128 safe for arbitrary signs.
 
 On SM80 or newer, the two-stage CuTe kernel overlaps asynchronous loads
-with tensor operations. It requires 16-byte aligned input pointers, leading
-dimensions and batch strides (eight FP16 elements), M divisible by 128,
-and N divisible by 64. The initial A5000 heuristic uses 128×128×64 tiles
-when both output dimensions exceed 4096 and N is divisible by 128.
-Otherwise it uses 128×64×64 tiles. For supported layouts that do not
-meet the staging requirements, a 32×32 warp kernel loads operands directly
-and uses the same 64-term conversion interval.
+with tensor operations. It uses 128×128×64 tiles when both output dimensions
+exceed 4096 and 128×64×64 otherwise. The 64-term conversion interval is
+independent of the public 128-element layout requirement.
 
 [check_f16i32_gemm](tests/check_f16i32_gemm.cu) compares the public GEMM
 and a serial split-K reference against integer cuBLAS on signed INT8
