@@ -1,6 +1,4 @@
-#include "internal.hpp"
-#include "full_rank.cuh"
-#include "syrk_plan.hpp"
+#include "pointer_syrk.hpp"
 #include <functional>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -45,16 +43,6 @@ struct Problem {
   }
 };
 
-static void check(cutlass::Status s) {
-  if (s != cutlass::Status::kSuccess) {
-    std::fprintf(stderr, "%s\n", cutlassGetStatusString(s));
-    std::exit(2);
-  }
-}
-
-using hyacin::intblas::Rank;
-using cutlass::gemm::GemmUniversalMode;
-
 struct Method {
   const char *name;
   std::function<void()> run;
@@ -62,39 +50,40 @@ struct Method {
   std::vector<float> times;
 };
 
-// In CUTLASS 4.9 RankK requires SplitKSerial=true for batch_count > 1.
-// kBatched selects independent batch offsets, each processing the entire K.
-template <class Op> void prepare(Op &op, const Problem &p, void *&workspace) {
-  typename Op::Arguments args(GemmUniversalMode::kBatched, {p.n, p.n, p.m}, p.batches, {1, 0}, p.a, p.out, p.out,
-                              p.sa, p.sc, p.sc, p.m, p.n, p.n);
-  check(Op::can_implement(args));
-  auto bytes = Op::get_workspace_size(args);
-  if (bytes)
-    check(cudaMalloc(&workspace, bytes));
-  check(op.initialize(args, workspace));
-}
-
 int main(int argc, char **argv) try {
   const int m = argc > 1 ? std::stoi(argv[1]) : 65536;
   const int n = argc > 2 ? std::stoi(argv[2]) : 2048;
   const int batches = argc > 3 ? std::stoi(argv[3]) : 4;
   const int rounds = argc > 4 ? std::stoi(argv[4]) : 24;
-  const int tile = argc == 7 ? std::stoi(argv[5]) : 0;
-  const int splits = argc == 7 ? std::stoi(argv[6]) : 1;
-  if ((argc > 5 && argc != 7) || (argc == 7 && tile != 64 && tile != 128) ||
-      splits < 1 || splits > m / 64 || batches > 65535 / splits || m <= 0 || m % 128 || m > 130944 || n <= 0 || n % 128 || n > 32768 || batches < 1 ||
-      batches > 65535 || rounds < 1 || rounds > 1000) {
-    std::fprintf(stderr, "usage: bench_syrk [M (128-aligned <=130944) N (128-aligned <=32768) batches rounds [tile(64|128) splits]]\n");
+  const bool pointer_override = argc == 8;
+  if ((argc > 5 && !pointer_override) || m <= 0 || m % 256 || m > 130816 ||
+      n <= 0 || n % 256 || n > 32768 || batches < 1 || batches > 65535 || rounds < 1 || rounds > 1000) {
+    std::fprintf(stderr, "usage: bench_syrk [K (256-aligned <=130816) N (256-aligned <=32768) batches rounds [tile_m tile_n parts]]\n");
     return 2;
   }
   const int64_t sa = int64_t(m) * n, sc = int64_t(n) * n;
   Problem p{m, n, batches, sa, sc};
   cudaDeviceProp gpu{};
   check(cudaGetDeviceProperties(&gpu, 0));
-  std::printf("%s M=%d N=%d batches=%d rounds=%d\n", gpu.name, m, n, batches, rounds);
+  std::printf("%s K=%d N=%d batches=%d rounds=%d\n", gpu.name, m, n, batches, rounds);
   check(cublasCreate(&p.handle));
+  cudaMemPoolProps props{};
+  props.allocType = cudaMemAllocationTypePinned;
+  props.location.type = cudaMemLocationTypeDevice;
+  check(cudaGetDevice(&props.location.id));
+  cudaMemPool_t pool;
+  check(cudaMemPoolCreate(&pool, &props));
   hyacin_intblas_handle_t h{};
-  check(hyacin_intblas_init(&h, p.handle));
+  check(hyacin_intblas_init(&h, p.handle, pool));
+  const int tm = pointer_override ? std::stoi(argv[5]) : 0;
+  const int tn = pointer_override ? std::stoi(argv[6]) : 0;
+  const int parts = pointer_override ? std::stoi(argv[7]) : 0;
+  const auto joint = hyacin::intblas::int8_pointer_plan(h, n, m, batches, tm, tn, parts);
+  const auto &plan = joint.outer;
+  if (!plan.tiles || (pointer_override && (!tm || !tn))) {
+    std::fprintf(stderr, "Invalid pointer SYRK plan. Use 256-aligned K and N, then tile_m tile_n parts.\n");
+    return 2;
+  }
   check(cudaMalloc(&p.a, sa * batches));
   check(cudaMalloc(&p.ref, sc * batches * sizeof(int32_t)));
   check(cudaMalloc(&p.out, sc * batches * sizeof(int32_t)));
@@ -114,41 +103,25 @@ int main(int argc, char **argv) try {
     check(cudaMemcpy(p.a + b * sa, input.data(), sa, cudaMemcpyHostToDevice));
   }
 
-  Rank<128, 64, 128, 64, 32> small;
-  Rank<256, 128, 64, 64, 64> large;
-  Rank<128, 128, 64, 64, 64> square;
-  void *scratch[3]{};
-  prepare(small, p, scratch[0]);
-  prepare(large, p, scratch[1]);
-  prepare(square, p, scratch[2]);
-  // Column-major RankK uses a transposed lower-triangle mainloop.
-  // Each active CTA computes a full tile, even at a padded row boundary.
-  auto rank_products = [n](int rows, int cols) {
-    int64_t count = 0;
-    for (int row = 0; row < n; row += rows)
-      for (int col = 0; col < n && col < row + rows; col += cols)
-        count += int64_t(rows) * cols;
-    return count;
-  };
-  auto diagonal = [n](int width) { return int64_t(n) * (n + width) / 2; };
   // cuBLAS panel dimensions are known, its internal MMA padding is opaque.
   int64_t blocked = 0;
   for (int end = n; end > 0; end -= 512)
     blocked += int64_t(end) * std::min(end, 512);
-  const int auto_tile = hyacin::intblas::syrk_plan(n, m, batches, h.sm_count).tile;
-  std::vector<Method> methods{{"cuBLAS-512", [&] { p.blocked(); }, blocked},
-                              {"RankK-128x64x128", [&] { check(small.run()); }, rank_products(128, 64)},
-                              {"RankK-256x128x64", [&] { check(large.run()); }, rank_products(256, 128)},
-                              {"RankK-128x128x64", [&] { check(square.run()); }, rank_products(128, 128)},
-                              {"IntBLAS-auto", [&] {
-                                 check(hyacin_intblas_i8_i32_upper_syrk(&h, n, m, p.a, m, sa, p.out, n, sc, batches));
-                               }, diagonal(auto_tile)}};
-  if (tile) {
-    std::printf("Forced tile=%d splits=%d\n", tile, splits);
-    methods.push_back({"CuTe-forced", [&] {
-      check(hyacin::intblas::split_syrk(&h, n, m, p.a, m, sa, p.out, n, sc, batches, tile, splits));
-    }, diagonal(tile)});
-  }
+  uint64_t threshold = UINT64_MAX;
+  check(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold));
+  // Warm the pool outside all timing. Sized for automatic splits on SM86.
+  void *warm = nullptr;
+  check(cudaMallocFromPoolAsync(&warm, 256ULL << 20, pool, h.stream));
+  check(cudaFreeAsync(warm, h.stream));
+  std::printf("Pointer tile=%dx%d jobs=%d K=%d*%d+%d*%d inner=%d\n", plan.m, plan.n, plan.tiles * batches,
+              plan.b1, plan.k1, plan.b2, plan.k2, joint.inner_splits);
+  std::vector<Method> methods{{"cuBLAS-512", [&] { p.blocked(); }, blocked}};
+  methods.push_back({pointer_override ? "IntBLAS-forced" : "IntBLAS-auto", [&] {
+    if (pointer_override)
+      check(hyacin::intblas::pointer_syrk(&h, n, m, p.a, m, sa, p.out, n, sc, batches, tm, tn, parts));
+    else
+      check(hyacin_intblas_i8_i32_upper_syrk(&h, n, m, p.a, m, sa, p.out, n, sc, batches));
+  }, int64_t(plan.tiles) * plan.m * plan.n});
   p.blocked();
   std::vector<int32_t> ref(sc), out(sc);
   for (size_t t = 1; t < methods.size(); ++t) {
@@ -206,11 +179,10 @@ int main(int argc, char **argv) try {
   }
   check(cudaEventDestroy(start));
   check(cudaEventDestroy(end));
-  for (auto ptr : scratch)
-    check(cudaFree(ptr));
   check(cudaFree(p.a));
   check(cudaFree(p.ref));
   check(cudaFree(p.out));
+  check(cudaMemPoolDestroy(pool));
   check(cublasDestroy(p.handle));
 } catch (const std::exception &e) {
   std::fprintf(stderr, "Invalid benchmark argument: %s\n", e.what());

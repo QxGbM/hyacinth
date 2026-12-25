@@ -31,15 +31,7 @@ function(intblas_cuda_target target)
   target_compile_options(${target} PRIVATE $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--expt-relaxed-constexpr>)
 endfunction()
 
-# Share the private CuTe launchers with in-tree tools without exporting
-# a tile or split override from the installed library.
-add_library(intblas_cute STATIC src/i8_syrk_cute.cu)
-intblas_cuda_target(intblas_cute)
-set_target_properties(intblas_cute PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_VISIBILITY_PRESET hidden)
-target_include_directories(intblas_cute PRIVATE include)
-target_link_libraries(intblas_cute PRIVATE CUDA::cublas)
-
-add_library(hyacin-intblas SHARED src/handle.cpp src/i8_gemm.cu src/i8_syrk.cu src/f16.cu)
+add_library(hyacin-intblas SHARED src/handle.cpp src/i8_gemm.cu src/f16.cu src/pointer_syrk.cu)
 add_library(Hyacin::IntBLAS ALIAS hyacin-intblas)
 intblas_cuda_target(hyacin-intblas)
 set_target_properties(hyacin-intblas PROPERTIES EXPORT_NAME IntBLAS)
@@ -47,12 +39,12 @@ target_include_directories(hyacin-intblas
   PRIVATE src
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>)
-target_link_libraries(hyacin-intblas PRIVATE intblas_cute PUBLIC CUDA::cublas CUDA::cudart)
+target_link_libraries(hyacin-intblas PUBLIC CUDA::cublas CUDA::cudart)
 
 add_executable(bench_syrk benchmarks/bench_syrk.cu)
-intblas_cuda_target(bench_syrk)
+hyacin_enable_warnings(bench_syrk)
 target_include_directories(bench_syrk PRIVATE src)
-target_link_libraries(bench_syrk PRIVATE Hyacin::IntBLAS intblas_cute)
+target_link_libraries(bench_syrk PRIVATE Hyacin::IntBLAS)
 
 if(BUILD_TESTING)
   add_subdirectory(tests)

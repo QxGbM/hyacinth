@@ -284,6 +284,40 @@ The check preserves `A` and `V`. For distributed inputs, it returns a **local**
 squared norm or residual; sum those values across ranks before computing the
 global relative error.
 
+## How upper SYRK uses pointer-batched GEMM
+
+For each panel of A, Hyacin needs the upper triangle of AᵀA. IntBLAS
+turns each active output tile into a GEMM batch item. The example shows
+two panels with four tiles per side. Each label is a batch index in the
+device pointer arrays. Columns advance first, followed by rows, panels
+and finally K segments. Blank entries require no work.
+
+```text
+               Input panel 0                  Input panel 1
+             col 0   1   2   3              col 0   1   2   3
+K segment 0    [b00][b01][b02][b03]           [b10][b11][b12][b13]
+                    [b04][b05][b06]                [b14][b15][b16]
+                         [b07][b08]                     [b17][b18]
+                              [b09]                          [b19]
+
+K segment 1    [b20][b21][b22][b23]           [b30][b31][b32][b33]
+                    [b24][b25][b26]                [b34][b35][b36]
+                         [b27][b28]                     [b37][b38]
+                              [b29]                          [b39]
+```
+
+For example, `b04` and `b24` contribute to the same diagonal tile of
+panel 0 over different ranges of K. A single setup kernel builds both
+input pointer arrays and the output pointers. Diagonal tiles are
+computed in full. Only the upper triangle is consumed.
+
+Hyacin binds its memory pool when it initializes the IntBLAS handle.
+It pads internal product dimensions, leading dimensions and strides
+to multiples of 256 elements. The caller
+still supplies the logical matrix dimensions. The same layout works for
+INT8 and integer FP16 upper SYRK in [IntBLAS](intblas/README.md#how-upper-syrk-uses-pointer-batched-gemm),
+which describes the split-K reduction and workspace reuse.
+
 ## Accuracy and performance settings
 
 Start with the defaults. `hyacinCreate` reads the following environment
@@ -297,7 +331,7 @@ variables; set them before creating the handle. The corresponding fields in
 | `HYACIN_QRCP_TRUNCATE_RANK` | `1` | Enables early rank truncation in the Gram factorization. Set to `0` to retain the full factor for SVD. |
 | `HYACIN_JACOBI_SVD_SWEEPS` | `3` | Jacobi sweep budget where that backend is selected. Set to `0` for bidiagonalization-based SVD; a negative value forces Jacobi with that absolute sweep count. |
 | `HYACIN_GRAM_SEGMENT_K` | `8192` | Reduction segment length used for local exponent scaling. Values of 0 or less use one global exponent per column, as in conventional Ozaki schemes. |
-| `HYACIN_TCGEMM_TARGET_K` | `16384` | Target K for CRT segmentation, rounded down to a multiple of 128 for the product. Smaller limb groups join the next populated group when available. Values below 128 disable both segmentation and pooling. |
+| `HYACIN_TCGEMM_TARGET_K` | `16384` | Target K for CRT segmentation, rounded down to a multiple of 256 for the product. Smaller limb groups join the next populated group when available. Values below 256 disable both segmentation and pooling. |
 | `HYACIN_STRIDE_BATCH_PERF_PENALTY` | `1.3` | Cost multiplier used by automatic Gram algorithm selection. |
 
 The default TSVD path chooses Gram quantization from the requested tolerance.

@@ -22,7 +22,7 @@ typedef struct {
   /* ENV{HYACIN_GRAM_ALGORITHM}: ['L'/'l'] to use only int-limb decomposition; ['C'/'c'] to use only CRT; Others for auto; Default: 'A' */
   /* ENV{HYACIN_STRIDE_BATCH_PERF_PENALTY}: Runtime multiplier for using StridedBatchGEMM over GEMM; only used for auto; Default: 1.3 */
   /* ENV{HYACIN_GRAM_SEGMENT_K}: Segment length for partioning K-dimension in HERK for local exponents; Default: 8192 */
-  /* ENV{HYACIN_TCGEMM_TARGET_K}: Target K for CRT segmentation and minimum limb group size in rows. Values below 128 disable both. Default 16384 */
+  /* ENV{HYACIN_TCGEMM_TARGET_K}: Target K for CRT segmentation and minimum limb group size in rows. Values below 256 disable both. Default 16384 */
   /* Tuning guide: Default options performs generally well across systems. */
   char GramMatrixAlgorithm;
   double StrideBatchPerfPenalty;

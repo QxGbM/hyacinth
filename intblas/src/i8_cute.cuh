@@ -1,5 +1,6 @@
 #pragma once
 #include "internal.hpp"
+#include <type_traits>
 #include <cute/tensor.hpp>
 #include <cutlass/gemm/collective/collective_mma.hpp>
 
@@ -8,7 +9,6 @@ namespace {
 using namespace cute;
 
 // Four warps, K-major operands. Each thread moves 16 bytes per async copy.
-// Upper SYRK supplies the same input for both operands.
 using Mma = TiledMMA<MMA_Atom<SM80_16x8x32_S32S8S8S32_TN>,
                      Layout<Shape<_2, _2, _1>>, Tile<_32, _32, _32>>;
 using Load = decltype(make_tiled_copy(
@@ -17,19 +17,26 @@ using Load = decltype(make_tiled_copy(
 using Shared = decltype(composition(Swizzle<2, 4, 3>{}, Layout<Shape<_16, _64>, Stride<_64, _1>>{}));
 using LdMatrix = Copy_Atom<SM75_U32x4_LDSM_N, uint8_t>;
 
-// Clear only the active output rectangle, preserving padding and gaps between batches.
-// A separate grid establishes stream ordering before the atomic updates.
-__global__ void clear_output(int n, int32_t *c, int ldc, int64_t sc) {
-  int row = blockIdx.x * 128 + threadIdx.x;
-  for (int col = blockIdx.y * 2 + threadIdx.y; col < n; col += gridDim.y * 2)
-    c[blockIdx.z * sc + int64_t(col) * ldc + row] = 0;
+template <class Output>
+__device__ int32_t *batch_output(Output c, int batch, int64_t stride) {
+  if constexpr (std::is_same_v<Output, int32_t *>)
+    return c + batch * stride;
+  else
+    return c[batch];
 }
 
-template <int N, bool Upper = true>
-__global__ void int8_gemm_kernel(int k, const int8_t *a, int lda, int64_t sa,
-                                 const int8_t *b, int ldb, int64_t sb,
-                                 int32_t *c, int ldc, int64_t sc, int splits) {
-  if (Upper && blockIdx.y > blockIdx.x) return;
+// Both layouts contain whole 64-by-4 rectangles. Leave padding and batch gaps untouched.
+template <class Output>
+__global__ void clear_output(Output c, int ldc, int64_t sc) {
+  const int row = blockIdx.x * blockDim.x + threadIdx.x;
+  const int col = blockIdx.y * blockDim.y + threadIdx.y;
+  batch_output(c, blockIdx.z, sc)[int64_t(col) * ldc + row] = 0;
+}
+
+template <int N, class Input, class Output>
+__global__ void int8_gemm_kernel(int k, Input a_batch, int lda, int64_t sa,
+                                 Input b_batch, int ldb, int64_t sb,
+                                 Output c_batch, int ldc, int64_t sc, int splits, int beta = 0) {
   using ShapeMNK = Shape<Int<N>, Int<N>, _64>;
   using Loop = cutlass::gemm::collective::CollectiveMma<
       cutlass::gemm::MainloopSm80CpAsync<3>, ShapeMNK,
@@ -43,9 +50,18 @@ __global__ void int8_gemm_kernel(int k, const int8_t *a, int lda, int64_t sa,
   const int stages = k / 64, base = stages / splits, extra = stages % splits;
   const int begin = part * base + (part < extra ? part : extra);
   const int count = base + int(part < extra);
-  a += batch * sa + begin * 64;
-  b += batch * sb + begin * 64;
-  c += batch * sc + row + col * ldc;
+  const int8_t *a, *b;
+  int32_t *c = batch_output(c_batch, batch, sc);
+  if constexpr (std::is_same_v<Output, int32_t *>) {
+    a = a_batch + batch * sa;
+    b = b_batch + batch * sb;
+  } else {
+    a = static_cast<const int8_t *>(a_batch[batch]);
+    b = static_cast<const int8_t *>(b_batch[batch]);
+  }
+  a += begin * 64;
+  b += begin * 64;
+  c += row + col * ldc;
   auto input = make_layout(make_shape(Int<N>{}, _64{}, count), make_stride(int64_t(lda), _1{}, _64{}));
   auto left = make_tensor(make_gmem_ptr(a + row * lda), input);
   auto input_b = make_layout(make_shape(Int<N>{}, _64{}, count), make_stride(int64_t(ldb), _1{}, _64{}));
@@ -56,8 +72,14 @@ __global__ void int8_gemm_kernel(int k, const int8_t *a, int lda, int64_t sa,
   clear(acc);
   Loop{}(acc, left, right, acc, make_coord_iterator(shape<2>(left)), count,
          make_tuple(N, N, 0), threadIdx.x, smem);
-  // Each active CTA owns its full tile, including diagonal tiles.
+  // With one split each CTA owns its full tile.
   if (splits == 1) {
+    if constexpr (!std::is_same_v<Output, int32_t *>) {
+      if (beta) {
+#pragma unroll
+        for (int i = 0; i < size(acc); ++i) acc(i) += dst(i);
+      }
+    }
     copy(acc, dst);
   } else {
 #pragma unroll

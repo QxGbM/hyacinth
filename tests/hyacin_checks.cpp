@@ -110,9 +110,9 @@ void check_gram_selector() {
     require(packed == reference, "Gram promotion changed the packed result");
   };
   for (int complex : {0, 1}) {
-    // Exercise a partial second 128-column tile and an unaligned CRT target.
-    h.TCGemmTargetK = 192;
-    run(complex, 512, {30, 30, 30, 30}, 'A', {}, 129);
+    // Exercise a partial second 256-column tile and an unaligned CRT target.
+    h.TCGemmTargetK = 384;
+    run(complex, 512, {30, 30, 30, 30}, 'A', {}, 257);
     h.TCGemmTargetK = 8192;
     run(complex, 4096, {30, 15, 20, 30}, 'A', {3});        // Exactly at the threshold.
     run(complex, 2048, {30, 5, 10, 15, 20, 30}, 'A', {3}); // Orders 1 and 2 join 3.
@@ -121,20 +121,17 @@ void check_gram_selector() {
     h.TCGemmTargetK = 16384;
     run(complex, 4096, {30, 5, 10, 20}, 'L', {4});         // All four orders merge.
     run(complex, 2048, {30, 5, 10, 20}, 'L', {4});         // Keep the undersized last limb.
-    h.TCGemmTargetK = 127;
-    run(complex, 64, {30, 5, 10, 20}, 'L', {1, 2, 3, 4}); // Pooling disabled.
-    h.TCGemmTargetK = 128;
-    run(complex, 64, {30, 5, 10, 20}, 'L', {2, 4});
+    h.TCGemmTargetK = 255;
+    run(complex, 128, {30, 5, 10, 20}, 'L', {1, 2, 3, 4}); // Pooling disabled.
+    h.TCGemmTargetK = 256;
+    run(complex, 128, {30, 5, 10, 20}, 'L', {2, 4});
   }
 }
 
-// Two maximal INT8 products exercise the CRT tail that used to be split
-// again. Compare packed results with an explicit three-way reduction using
-// the same column scales, including complex CRT's extra moduli.
-void check_gram_segments() {
-  constexpr int block = 130944, m = 2 * block, n = 3;
-  Handle handle;
-  auto& h = handle.value;
+// Compare a single Gram call with explicitly partitioned inputs using
+// identical column scales. Include complex CRT's extra moduli.
+void compare_gram_segments(hyacinHandle_t& h, int m) {
+  constexpr int block = 130816, n = 3;
   h.TCGemmTargetK = m;
   h.QuantizeBitCorrection = 12;
   std::vector<cuDoubleComplex> input(m * n);
@@ -160,11 +157,34 @@ void check_gram_segments() {
     gram(0, m);
     check(cudaMemcpy(whole.data(), result.data, words * sizeof(uint64_t), cudaMemcpyDeviceToHost));
     gram(0, block);
-    gram(block, 65536);
-    gram(block + 65536, block - 65536);
+    for (int offset = block; offset < m; offset += 65536)
+      gram(offset, std::min(65536, m - offset));
     check(cudaMemcpy(split.data(), result.data, words * sizeof(uint64_t), cudaMemcpyDeviceToHost));
     require(whole == split, "Gram output changed with the K partition");
   }
+}
+
+void check_gram_segments() {
+  cudaMemPoolProps props{};
+  props.allocType = cudaMemAllocationTypePinned;
+  props.location.type = cudaMemLocationTypeDevice;
+  check(cudaGetDevice(&props.location.id));
+  cudaMemPool_t pool;
+  check(cudaMemPoolCreate(&pool, &props));
+  hyacinHandle_t h{};
+  h.mempool = pool;
+  hyacinCreate(&h);
+  require(h.mempool == pool, "Hyacin replaced a supplied pool");
+  // First unaligned tail, former 128-aligned maximum, two full products.
+  for (int m : {130817, 130944, 2 * 130816})
+    compare_gram_segments(h, m);
+  check(cudaStreamSynchronize(h.cudaStream));
+  hyacinDestroy(&h);
+  uint64_t used = 0, peak = 0;
+  check(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemHigh, &peak));
+  check(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used));
+  require(peak > 0 && used == 0, "Gram workspace was not returned to the supplied pool");
+  check(cudaMemPoolDestroy(pool));
 }
 
 template <class T, class Make>

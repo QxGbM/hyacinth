@@ -13,7 +13,7 @@ exact within each partial and allows wider limbs in Ozaki schemes.
 | 4096 | 128 × 64 × 64 | 53.09 | 51.16 |
 | 8192 | 128 × 128 × 64 | 54.20 | 52.97 |
 
-These are effective rates for one tightly packed matrix per call. Count
+These historical measurements predate pointer-batched SYRK. They are effective rates for one tightly packed matrix per call. Count
 `2MNK` operations for GEMM and `N(N+1)K` for upper SYRK, excluding any
 extra work below the diagonal. The benchmark alternated call order and
 used median CUDA event times after two warm-up rounds, with 20 measured
@@ -27,10 +27,10 @@ GEMM with INT32 accumulation exactly.
   used 124 registers per thread and 48 KiB of shared memory per CTA,
   allowing two CTAs per SM.
 
-## Host-side K segmentation for CUTLASS RankK
+## Outer split-K in pointer-batched SYRK
 
-- [ ] Evaluate splitting long INT8 upper SYRK reductions into multiple
-  RankK launches inside IntBLAS. Keep this independent of Hyacin's CRT
+- [ ] Compare the automatic pointer GEMM plan with explicit outer splits
+  for long INT8 upper SYRK reductions. Keep this independent of Hyacin's CRT
   modulus selection, limb pooling and INT32 overflow checks.
 
 ### A5000 measurements
@@ -54,10 +54,10 @@ batch stride, so its benefit still needs measurement.
 
 ### Proposed experiment
 
-1. Extend [bench_syrk.cu](benchmarks/bench_syrk.cu) with a fixed batch
+1. Run [bench_syrk.cu](benchmarks/bench_syrk.cu) with a fixed batch
    count of 13 and N = 2048. Sweep K over 2048, 4096, 8192, 16384, 32768,
-   49152, 65536, 73728, 98304 and 130944. For each total K, compare one
-   launch with a host loop that performs the same total reduction.
+   49152, 65536, 73728, 98304 and 130816. For each total K, compare the
+   automatic plan with forced tile sizes and outer split counts.
 2. Compare strided subviews with packed chunks. Include launch, output
    accumulation and any packing costs. Verify the upper triangle bit for
    bit against the unsplit result, including a short final chunk. Preserve

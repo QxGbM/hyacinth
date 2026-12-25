@@ -43,7 +43,7 @@ template <class T> T *alloc(size_t count) {
   return p;
 }
 
-static bool run(cublasHandle_t blas, int m, int n, int k) {
+static bool run(const hyacin_intblas_handle_t &handle, int m, int n, int k) {
   auto a = alloc<int8_t>(m * k), b = alloc<int8_t>(n * k);
   auto ah = alloc<Half>(m * k), bh = alloc<Half>(n * k);
   auto d = alloc<int32_t>(m * n);
@@ -67,7 +67,7 @@ static bool run(cublasHandle_t blas, int m, int n, int k) {
   init(a, ah, m);
   init(b, bh, n);
   int one = 1, zero = 0;
-  check(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, CUDA_R_8I, k, b, CUDA_R_8I, k, &zero,
+  check(cublasGemmEx(handle.blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, CUDA_R_8I, k, b, CUDA_R_8I, k, &zero,
                      d, CUDA_R_32I, m, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
   std::vector<int32_t> ref(m * n), got(m * n);
   size_t bytes = ref.size() * sizeof(int32_t);
@@ -89,9 +89,7 @@ static bool run(cublasHandle_t blas, int m, int n, int k) {
   check(op(args, workspace));
   bool ok = verify("serial-split-K");
   check(cudaMemset(d, 0x55, bytes));
-  hyacin_intblas_handle_t h{};
-  check(hyacin_intblas_init(&h, blas));
-  check(hyacin_intblas_f16_i32_gemm(&h, m, n, k, ah, k, 0, bh, k, 0, d, m, 0, 1));
+  check(hyacin_intblas_f16_i32_gemm(&handle, m, n, k, ah, k, 0, bh, k, 0, d, m, 0, 1));
   ok = verify("CuTe-f16-i32-gemm") && ok;
   check(cudaFree(workspace));
   check(cudaFree(d));
@@ -105,7 +103,7 @@ static bool run(cublasHandle_t blas, int m, int n, int k) {
 // The first 64 products sum to +/-2^24. The next tile adds one unit
 // that would be lost if the FP32 accumulator survived across tiles.
 static bool check_wide(const hyacin_intblas_handle_t &h, int n, int k, int offset) {
-  const int ld = k + 128, ldc = n + 128;
+  const int ld = k + 256, ldc = n + 256;
   std::vector<Half> input(offset + n * ld, Half(0));
   for (int j = 0; j < n; ++j) {
     for (int i = 0; i < k; ++i) {
@@ -120,6 +118,7 @@ static bool check_wide(const hyacin_intblas_handle_t &h, int n, int k, int offse
   int bad = 0;
   for (bool upper : {false, true}) {
     check(cudaMemset(c, 0x55, result.size() * sizeof(int32_t)));
+    if (upper && (n % 256 || k % 256)) continue;
     if (upper)
       check(hyacin_intblas_f16_i32_upper_syrk(&h, n, k, a + offset, ld, 0, c, ldc, 0, 1));
     else
@@ -142,10 +141,14 @@ static bool check_wide(const hyacin_intblas_handle_t &h, int n, int k, int offse
 int main() {
   cublasHandle_t blas;
   check(cublasCreate(&blas));
-  bool ok = run(blas, 256, 384, 8192) && run(blas, 128, 256, 65536) && run(blas, 8192, 8192, 8192);
+  int device;
+  cudaMemPool_t pool;
+  check(cudaGetDevice(&device));
+  check(cudaDeviceGetDefaultMemPool(&pool, device));
   hyacin_intblas_handle_t h{};
-  check(hyacin_intblas_init(&h, blas));
-  ok = check_wide(h, 128, 128, 0) && check_wide(h, 256, 256, 64) && check_wide(h, 4224, 128, 0) && ok;
+  check(hyacin_intblas_init(&h, blas, pool));
+  bool ok = run(h, 256, 384, 8192) && run(h, 128, 256, 65536) && run(h, 8192, 8192, 8192);
+  ok = check_wide(h, 128, 128, 0) && check_wide(h, 256, 256, 64) && check_wide(h, 4352, 256, 0) && ok;
   check(cublasDestroy(blas));
   return ok ? 0 : 1;
 }
