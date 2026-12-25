@@ -179,6 +179,53 @@ layouts for device pointer batches. It requests one heuristic result with
 a 2 GiB workspace limit, then allocates only the requested bytes from the
 handle pool on the bound stream. No candidate timing occurs during dispatch.
 
+### RTX A5000 pipeline depth and CTA residency
+
+The [SM80 CuTe kernel](src/i8_cute.cuh) keeps three asynchronous copy
+stages (`MainloopSm80CpAsync<3>`). On two 64-SM RTX A5000s (SM86, revision
+`fa10507`), six stages increased total time by 0.71% across 1,138 layouts
+per GPU (583 strided GEMMs, 213 pointer-batched GEMMs and 342 upper SYRKs).
+For calls taking at least 100 µs with three stages, the increase was 0.60%.
+Tile sizes and split counts stayed fixed. Percentages compare sums of
+median CUDA event times over three passes with a warm memory pool.
+All required INT32 output entries matched cuBLAS exactly.
+
+| CuTe tile | Shared memory per CTA, 3 → 6 stages | Max resident CTAs per SM, 3 → 6 stages | Total time change |
+|---|---:|---:|---:|
+| 64 × 64 × 64 | 24 → 48 KiB | 4 → 2 | +4.42% |
+| 128 × 128 × 64 | 48 → 96 KiB | 2 → 1 | +0.63% |
+
+**Separating pipeline depth from residency.** A follow-up compared 51
+layouts selected from the sweep with 128-square tiles, 65–256 CTAs
+including splits, and at least 8192 K terms per split on average.
+Six stages saved 7.46% in aggregate. Reserving the same 96 KiB per CTA
+with three stages saved 7.88%. The extra 48 KiB went unused, and
+`cuobjdump` confirmed identical GPU instructions for the two three-stage
+variants. The lower residency limit reproduced the large gains without
+a deeper pipeline.
+
+**One byte crossed the residency threshold.** For strided GEMM with
+M = N = 384, K = 49152, batch count 5 and `split_k = 4`, the 128-square
+kernel launched 180 CTAs. We replayed the same three-stage CUDA graph,
+varying only the unused dynamic shared memory requested by the GEMM
+node above its 48 KiB static allocation. Times are medians of 41 shuffled
+rounds including the output clear. CTA limits are CUDA occupancy API
+predictions.
+
+| Extra bytes per CTA | Max CTAs per SM | GPU 0 | GPU 1 |
+|---:|---:|---:|---:|
+| 0 | 2 | 673.8 µs | 710.7 µs |
+| 1024 | 2 | 678.9 µs | 707.6 µs |
+| 1025 | 1 | 483.3 µs | 505.9 µs |
+| 49152 | 1 | 483.3 µs | 506.8 µs |
+
+Crossing from 1024 to 1025 bytes cut elapsed time by about 29% on both
+GPUs. With batch count 1 (36 CTAs), the same change had no effect.
+These timings establish sensitivity to residency for specific grids.
+They do not identify which hardware resource limited throughput.
+The gains were too shape-dependent to justify adding a residency knob
+to the [automatic selector](src/i8_plan.hpp).
+
 ### Hopper CuTe specialization
 
 On SM90, builds with a `90a` target use the [WGMMA kernel](src/i8_hopper.cu)
