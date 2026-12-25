@@ -62,8 +62,8 @@ int main() {
     const auto mid_k = int8_pointer_plan(model, 512, 32768, 2);
     CHECK(mid_k.use_lt || mid_k.outer.m != 128 || mid_k.outer.split() || mid_k.inner_splits != 3);
     const auto long_k = int8_pointer_plan(model, 1024, 98304, 4);
-    CHECK(long_k.inner_splits || long_k.use_lt != (version >= 90));
-    if (version < 90)
+    CHECK(long_k.inner_splits || long_k.use_lt != (version >= 100));
+    if (version < 100)
       CHECK(long_k.outer.m != 256 || !long_k.outer.split());
     else {
       CHECK(long_k.outer.m != 128 || long_k.outer.split() || long_k.outer.k1 != 98304);
@@ -76,6 +76,24 @@ int main() {
     CHECK(int8_pointer_plan(model, 512, 32768, 2, 128, 128, 4).outer.b1 != 4);
     CHECK(int8_pointer_plan(model, 256, 32768, 22000).inner_splits);
   }
+  // The GH200 planner still partitions small grids but leaves a well-filled
+  // 468-job batch intact. SM100 delegates both grids to Lt.
+  model.sm_count = 132;
+  model.sm_version = 90;
+  const auto split = int8_pointer_plan(model, 1024, 98304, 4);
+  CHECK(split.use_lt || split.inner_splits || split.outer.m != 256 || split.outer.b1 != 4 || split.outer.b2);
+  const auto full = int8_pointer_plan(model, 2048, 130816, 13);
+  CHECK(full.use_lt || full.outer.split() || full.outer.tiles != 36);
+  const auto wave = int8_pointer_plan(model, 1024, 98304, 13);
+  CHECK(wave.use_lt || wave.outer.split() || wave.outer.m != 256 || wave.outer.n != 256);
+  const auto wide = int8_pointer_plan(model, 2048, 65536, 13);
+  CHECK(wide.use_lt || wide.outer.split() || wide.outer.tiles != 36);
+  CHECK(!int8_pointer_plan(model, 2048, 65536, 13, 256, 256, 2).outer.split());
+  model.sm_version = 100;
+  const auto delegated = int8_pointer_plan(model, 1024, 98304, 4);
+  CHECK(!delegated.use_lt || delegated.outer.split() || delegated.outer.m != 128);
+  model.sm_count = 64;
+  model.sm_version = 121;
   for (int k = 256; k <= 130816; k += 256)
     for (int width : {256, 512, 1024, 2048})
       for (int panels : {1, 2, 4, 8, 13}) {

@@ -319,7 +319,10 @@ It pads internal product dimensions, leading dimensions and strides
 to multiples of 256 elements. The caller
 still supplies the logical matrix dimensions. The same layout works for
 INT8 and integer FP16 upper SYRK in [IntBLAS](intblas/README.md#how-upper-syrk-uses-pointer-batched-gemm),
-which describes the split-K reduction and workspace reuse.
+which describes the split-K reduction and workspace reuse. Automatic
+INT8 upper SYRK retains outer K partitioning through SM90. On SM100
+and newer the vendor path delegates full K to cuBLASLt. The SM100
+cutoff is provisional pending measurements on that architecture.
 
 ## Accuracy and performance settings
 

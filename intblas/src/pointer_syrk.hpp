@@ -115,9 +115,9 @@ struct Int8PointerPlan {
 
 inline Int8PointerPlan int8_pointer_plan(const hyacin_intblas_handle_t &h, int width, int k, int panels,
                                          int m = 0, int n = 0, int parts = 0) {
-  const bool full_k = h.sm_version >= 90 && !m && !n && !parts;
-  // Do not score outer partitions on SM90+. A positive inner split
-  // request below still selects the same CuTe kernel on every SM.
+  const bool full_k = h.sm_version >= 100 && !m && !n && !parts;
+  // Do not score outer partitions on SM100+. A positive inner split
+  // request below still selects CuTe on every SM.
   const int side = width < 1536 ? 128 : 256;
   const auto base = full_k ? pointer_plan(width, k, panels, h.sm_count, side, side, 1)
                            : pointer_plan(width, k, panels, h.sm_count, m, n, parts);
@@ -128,12 +128,17 @@ inline Int8PointerPlan int8_pointer_plan(const hyacin_intblas_handle_t &h, int w
   if (tiles > 65535 / panels)
     return {base, 0, full_k};
   const int jobs = int(tiles) * panels;
-  // At long K delegate the batch to Lt, with outer slices on SM80-89.
+  // At long K delegate the batch to Lt, with outer slices through SM90.
   // Keep smaller grids in GEMM when there are too few 256-square jobs.
   if ((k >= 45056 && jobs > 2 * sms) || (k >= 57344 && jobs > sms) ||
       (k >= 90112 && 2 * jobs >= sms) || (k >= 122880 && 4 * jobs >= sms)) {
     if (full_k)
       return {base, 0, true};
+    // On GH200 each 256-square job can feed multiple physical CTAs.
+    // Once the job count reaches three quarters of the SM count, avoid
+    // the extra reduction and the narrow near-wave rectangle.
+    if (h.sm_version == 90 && 4 * pointer_tiles(width, 256, 256) * panels >= 3LL * sms)
+      return {pointer_plan(width, k, panels, sms, 256, 256, 1)};
     // For equal lengths, four slices already cover at least one wave
     // here. Extra slices increased reduction traffic on the A5000.
     if (base.m == 256 && base.n == 256 && base.tiles * panels * 4 >= sms &&

@@ -5,6 +5,10 @@
 #include <cutlass/gemm/collective/collective_mma.hpp>
 
 namespace hyacin::intblas {
+template <class Input, class Output>
+cublasStatus_t hopper_gemm(const Handle *h, dim3 grid, int tile, int k, Input a, int lda, int64_t sa,
+                           Input b, int ldb, int64_t sb, Output c, int ldc, int64_t sc, int splits, int beta);
+
 namespace {
 using namespace cute;
 
@@ -33,16 +37,10 @@ __global__ void clear_output(Output c, int ldc, int64_t sc) {
   batch_output(c, blockIdx.z, sc)[int64_t(col) * ldc + row] = 0;
 }
 
+// Common addressing and K partitioning for both MMA implementations.
 template <int N, class Input, class Output>
-__global__ void int8_gemm_kernel(int k, Input a_batch, int lda, int64_t sa,
-                                 Input b_batch, int ldb, int64_t sb,
-                                 Output c_batch, int ldc, int64_t sc, int splits, int beta = 0) {
-  using ShapeMNK = Shape<Int<N>, Int<N>, _64>;
-  using Loop = cutlass::gemm::collective::CollectiveMma<
-      cutlass::gemm::MainloopSm80CpAsync<3>, ShapeMNK,
-      int8_t, Stride<int64_t, _1>, int8_t, Stride<int64_t, _1>, Mma,
-      Load, Shared, LdMatrix, cute::identity, Load, Shared, LdMatrix, cute::identity>;
-  __shared__ __align__(16) char smem[sizeof(typename Loop::SharedStorage)];
+__device__ auto gemm_tile(int k, Input a_batch, int lda, int64_t sa, Input b_batch, int ldb, int64_t sb,
+                          Output c_batch, int ldc, int64_t sc, int splits) {
   int64_t row = blockIdx.y * N, col = blockIdx.x * N;
   // Balance whole MMA stages. The first remainder partitions get one
   // extra stage, so even non-divisible reductions need no masked loads.
@@ -67,24 +65,42 @@ __global__ void int8_gemm_kernel(int k, Input a_batch, int lda, int64_t sa,
   auto input_b = make_layout(make_shape(Int<N>{}, _64{}, count), make_stride(int64_t(ldb), _1{}, _64{}));
   auto right = make_tensor(make_gmem_ptr(b + col * ldb), input_b);
   auto output = make_tensor(make_gmem_ptr(c), make_shape(Int<N>{}, Int<N>{}), make_stride(_1{}, int64_t(ldc)));
-  auto dst = Mma{}.get_slice(threadIdx.x).partition_C(output);
-  auto acc = partition_fragment_C(Mma{}, take<0, 2>(ShapeMNK{}));
-  clear(acc);
-  Loop{}(acc, left, right, acc, make_coord_iterator(shape<2>(left)), count,
-         make_tuple(N, N, 0), threadIdx.x, smem);
+  return make_tuple(left, right, output);
+}
+
+template <class Acc, class Dst>
+__device__ void store_tile(Acc &acc, Dst &dst, int splits, int beta) {
   // With one split each CTA owns its full tile.
   if (splits == 1) {
-    if constexpr (!std::is_same_v<Output, int32_t *>) {
-      if (beta) {
+    if (beta) {
 #pragma unroll
-        for (int i = 0; i < size(acc); ++i) acc(i) += dst(i);
-      }
+      for (int i = 0; i < size(acc); ++i) acc(i) += dst(i);
     }
     copy(acc, dst);
   } else {
 #pragma unroll
     for (int i = 0; i < size(acc); ++i) atomicAdd(&dst(i), acc(i));
   }
+}
+
+template <int N, class Input, class Output>
+__global__ void int8_gemm_kernel(int k, Input a_batch, int lda, int64_t sa,
+                                 Input b_batch, int ldb, int64_t sb,
+                                 Output c_batch, int ldc, int64_t sc, int splits, int beta = 0) {
+  using ShapeMNK = Shape<Int<N>, Int<N>, _64>;
+  using Loop = cutlass::gemm::collective::CollectiveMma<
+      cutlass::gemm::MainloopSm80CpAsync<3>, ShapeMNK,
+      int8_t, Stride<int64_t, _1>, int8_t, Stride<int64_t, _1>, Mma,
+      Load, Shared, LdMatrix, cute::identity, Load, Shared, LdMatrix, cute::identity>;
+  __shared__ __align__(16) char smem[sizeof(typename Loop::SharedStorage)];
+  auto [left, right, output] = gemm_tile<N>(k, a_batch, lda, sa, b_batch, ldb, sb, c_batch, ldc, sc, splits);
+  const int count = size<2>(left);
+  auto dst = Mma{}.get_slice(threadIdx.x).partition_C(output);
+  auto acc = partition_fragment_C(Mma{}, take<0, 2>(ShapeMNK{}));
+  clear(acc);
+  Loop{}(acc, left, right, acc, make_coord_iterator(shape<2>(left)), count,
+         make_tuple(N, N, 0), threadIdx.x, smem);
+  store_tile(acc, dst, splits, beta);
 }
 } // namespace
 } // namespace hyacin::intblas

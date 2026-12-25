@@ -179,9 +179,35 @@ layouts for device pointer batches. It requests one heuristic result with
 a 2 GiB workspace limit, then allocates only the requested bytes from the
 handle pool on the bound stream. No candidate timing occurs during dispatch.
 
-The CUTLASS `Sm80` tag selects the kernel implementation. The default
-build compiles it for each target and includes generic `compute_80` PTX
-for driver JIT compilation on newer GPUs. Keep a generic virtual target
+### Hopper CuTe specialization
+
+On SM90, builds with a `90a` target use the [WGMMA kernel](src/i8_hopper.cu)
+for both strided and pointer-batched CuTe calls. The selector, 64-term K
+partition boundaries and INT32 atomic updates stay the same. The goal is
+to fill a small output grid with independent K partitions. Lt still handles
+the larger grids chosen by the existing selector.
+
+| Output tile | Warp groups per CTA | Pipeline slots | Shared memory per CTA |
+|---|---:|---:|---:|
+| 64 × 64 | 1 | 6 | 48 KiB |
+| 128 × 128 | 2 | 6 | 96 KiB |
+
+Each warp group computes 64 rows with signed INT8 WGMMA instructions.
+Asynchronous 16-byte copies fill swizzled shared memory for both operands.
+The two groups in a 128-square CTA reuse the same B tile. Even a single
+64-term partition is valid. Empty copy groups drain the pipeline without
+reading past the end of the partition.
+
+On a 132-SM GH200 (CUDA 13.4), Nsight Systems measured 1.32× aggregate
+speedup over the SM80 kernel for 24 CuTe GEMMs taking at least 1 ms
+inside upper SYRK. Those tiles used direct stores. For 98 atomic split-K
+cases with fewer than 132 output tiles and a baseline of at least 100 µs,
+the speedup was 1.51×. These ratios compare sums of median kernel times
+at identical tile and split counts. They exclude setup and output clears.
+
+Other devices and builds without a `90a` target use the [SM80 CuTe
+implementation](src/i8_cute.cuh). The default build includes generic
+`compute_80` PTX for driver JIT compilation on newer GPUs. Keep a generic virtual target
 (e.g. `80-virtual`) when customizing the architecture list for portability.
 An `sm_80` cubin alone cannot run on SM90 or SM100. Architecture-specific
 PTX such as `compute_90a` cannot serve as a general fallback either.
@@ -269,20 +295,26 @@ at moderate K is 128-square CuTe. Both use one outer slice and can subdivide
 K internally to fill waves. Long reductions transition to the vendor path
 at a threshold that depends on the number of 128-square jobs and SM count.
 
-- **SM80 through SM89** retain outer splitting on the vendor path. The
+- **SM80 through SM90** retain outer splitting on the vendor path. The
   planner typically uses 256-square tiles or a 256 by 128 rectangle near
   a full wave. When four equal 256-square slices cover a wave, automatic
-  INT8 plans cap those outer splits at four.
-- **SM90 and newer** pass full K to cuBLASLt in a single pointer batch on
+  INT8 plans cap those outer splits at four. On SM90 the vendor path
+  keeps a single 256-square slice when its job count across panels
+  reaches three quarters of the SM count (99 jobs on a 132-SM GH200).
+  A 256-square job can already supply several physical CTAs. This avoids
+  unnecessary partial outputs and reductions on well-filled grids.
+- **SM100 and newer** pass full K to cuBLASLt in a single pointer batch on
   the vendor path. For logical tile side T and q = N / T there are
   q(q + 1) / 2 jobs per panel. T is 128 below N = 1536 and 256 otherwise.
   Lt chooses physical CTA dimensions and whether to partition K.
 
-**SM90 is a provisional IntBLAS dispatch cutoff.** Whether cuBLASLt starts
-using internal split-K for INT8 pointer batches at SM90 is unknown. For
-256 × 256 × 130816 with 468 jobs, cuBLASLt 13.8 selected one K partition
-on both RTX A5000s (SM86) and four on the RTX 5080 (SM120). We have
-not measured this case on Hopper (SM90).
+**SM100 is a provisional dispatch cutoff.** For 256 × 256 × 130816
+with 468 pointer-array jobs, cuBLASLt 13.8 selected one K partition on
+the RTX A5000 (SM86) and GH200 (SM90), and four on the RTX 5080 (SM120).
+On GH200, all 53,144 full-K descriptor queries returned one partition
+(N = 256…2048 and K = 256…130816 in steps of 256, 1…13 panels).
+The GH200 outer planner can still select a single slice for large grids.
+Internal split-K on SM100 and SM103 remains unverified.
 
 The benchmark reports `inner=cuBLASLt` for full-K Lt, a positive number
 for requested CuTe splits and zero for the standard pointer GEMM selector.

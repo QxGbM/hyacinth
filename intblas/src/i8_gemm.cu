@@ -14,6 +14,10 @@ static cublasStatus_t small_gemm(const Handle *h, int m, int n, int k, Input a, 
     if (cudaGetLastError() != cudaSuccess) return CUBLAS_STATUS_EXECUTION_FAILED;
   }
   dim3 grid(n / tile, m / tile, batches * splits);
+#ifdef HYACIN_INTBLAS_SM90A
+  if (h->sm_version == 90)
+    return hopper_gemm(h, grid, tile, k, a, lda, sa, b, ldb, sb, c, ldc, sc, splits, beta);
+#endif
   if (tile == 128)
     int8_gemm_kernel<128><<<grid, 128, 0, h->stream>>>(k, a, lda, sa, b, ldb, sb, c, ldc, sc, splits, beta);
   else

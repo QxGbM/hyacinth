@@ -34,6 +34,20 @@ endfunction()
 add_library(hyacin-intblas SHARED src/handle.cpp src/i8_gemm.cu src/f16.cu src/pointer_syrk.cu)
 add_library(Hyacin::IntBLAS ALIAS hyacin-intblas)
 intblas_cuda_target(hyacin-intblas)
+
+# WGMMA requires an architecture-specific binary. Keep it out of generic
+# PTX and leave builds without 90a on the portable CuTe implementation.
+set(hopper_archs ${CMAKE_CUDA_ARCHITECTURES})
+list(FILTER hopper_archs INCLUDE REGEX "^90a(-(real|virtual))?$")
+if(hopper_archs)
+  add_library(intblas_hopper OBJECT src/i8_hopper.cu)
+  intblas_cuda_target(intblas_hopper)
+  target_link_libraries(intblas_hopper PRIVATE CUDA::cublasLt CUDA::cudart)
+  target_include_directories(intblas_hopper PRIVATE include)
+  set_target_properties(intblas_hopper PROPERTIES CUDA_ARCHITECTURES "${hopper_archs}" POSITION_INDEPENDENT_CODE ON)
+  target_sources(hyacin-intblas PRIVATE $<TARGET_OBJECTS:intblas_hopper>)
+  target_compile_definitions(hyacin-intblas PRIVATE HYACIN_INTBLAS_SM90A)
+endif()
 set_target_properties(hyacin-intblas PROPERTIES EXPORT_NAME IntBLAS)
 target_include_directories(hyacin-intblas
   PRIVATE src

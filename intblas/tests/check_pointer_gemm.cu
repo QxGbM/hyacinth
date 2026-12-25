@@ -126,6 +126,11 @@ int main() {
     test<int8_t>(h, 192, 128, 2176, 3, false, splits);
     test<int8_t>(h, 256, 384, 2176, 3, false, splits);
   }
+  // Drain a six-slot pipeline with just one or two 64-term stages.
+  for (int m : {64, 128}) {
+    test<int8_t>(h, m, 128, 128, 3, false, 2);
+    test<int8_t>(h, m, 128, 384, 3, false, 5);
+  }
   test<int8_t>(h, 256, 256, 16640, 2, false);
   test<__half>(h, 128, 64, 2048, 3, false);
   test<__half>(h, 256, 128, 16640, 5, false);
