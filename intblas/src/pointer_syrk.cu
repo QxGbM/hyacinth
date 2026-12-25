@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "pointer_syrk.hpp"
+#include "lt_gemm.hpp"
 
 namespace hyacin::intblas {
 namespace {
@@ -62,9 +63,18 @@ static cublasStatus_t run_syrk(const Handle *h, int width, int k, const T *a, in
   const int64_t ptrs = 2LL * count + slots + (p.split() ? jobs : 0);
   const int64_t bytes = (ptrs * sizeof(void *) + 255) & ~int64_t(255);
   const int64_t elements = p.split() ? slots * p.m * p.n : 0;
-  // One stream-ordered allocation. In direct mode only pointer arrays exist.
+  // The tail of the same stream-ordered allocation holds either outer
+  // partials or the workspace requested by the selected Lt algorithm.
+  size_t scratch = elements * sizeof(int32_t);
+  LtGemm lt;
+  if (plan.use_lt) {
+    status = lt.select(h, p.m, p.n, k, lda, lda, ldc, jobs, CUBLASLT_BATCH_MODE_POINTER_ARRAY, 128);
+    if (status != CUBLAS_STATUS_SUCCESS)
+      return status;
+    scratch = lt.choice.workspaceSize;
+  }
   void *allocation = nullptr;
-  if (cudaMallocFromPoolAsync(&allocation, bytes + elements * sizeof(int32_t), h->mempool, h->stream) != cudaSuccess)
+  if (cudaMallocFromPoolAsync(&allocation, bytes + scratch, h->mempool, h->stream) != cudaSuccess)
     return CUBLAS_STATUS_ALLOC_FAILED;
   const void **left = static_cast<const void **>(allocation), **right = left + count;
   int32_t **dst = static_cast<int32_t **>(allocation) + 2LL * count, **outputs = dst + slots;
@@ -74,6 +84,8 @@ static cublasStatus_t run_syrk(const Handle *h, int width, int k, const T *a, in
   if (cudaGetLastError() != cudaSuccess)
     status = CUBLAS_STATUS_EXECUTION_FAILED;
   auto gemm = [&](int start, int length, int batches, int beta) {
+    if (plan.use_lt)
+      return lt.run(h, left, right, dst, 0, scratch ? static_cast<char *>(allocation) + bytes : nullptr);
     const int ld = p.split() ? p.m : ldc;
     if constexpr (sizeof(T) == 1)
       return hyacin_intblas_i8_i32_gemm_batched(h, p.m, p.n, length, left + start, lda, right + start,

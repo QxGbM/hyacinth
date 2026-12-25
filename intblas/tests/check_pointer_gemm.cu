@@ -105,17 +105,18 @@ void test(hyacin_intblas_handle_t &h, int m, int n, int k, int batches, bool syr
   CHECK(cudaFree(dc));
 }
 int main() {
-  cublasHandle_t blas;
+  cublasLtHandle_t lt;
   cudaStream_t stream;
   cudaMemPool_t pool;
   CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  CHECK(cublasCreate(&blas));
-  CHECK(cublasSetStream(blas, stream));
+  CHECK(cublasLtCreate(&lt));
   hyacin_intblas_handle_t h{};
   int device;
   CHECK(cudaGetDevice(&device));
   CHECK(cudaDeviceGetDefaultMemPool(&pool, device));
-  CHECK(hyacin_intblas_init(&h, blas, pool));
+  CHECK(hyacin_intblas_init(&h, lt, stream, pool));
+  // Force the automatic Lt route with unequal pitches, permuted pointers and beta=0/1.
+  test<int8_t>(h, 256, 256, 1024, 32, false);
   test<int8_t>(h, 128, 128, 1024, 3, false);
   test<int8_t>(h, 64, 128, 4096, 3, false);
   test<int8_t>(h, 128, 128, 32768, 2, false);
@@ -132,7 +133,7 @@ int main() {
     test<int8_t>(h, 256, 256, k, 2, true);
     test<__half>(h, 256, 256, k, 2, true);
   }
-  CHECK(cublasDestroy(blas));
+  CHECK(cublasLtDestroy(lt));
   CHECK(cudaStreamDestroy(stream));
   puts("Exact CPU comparisons and output guards passed");
 }

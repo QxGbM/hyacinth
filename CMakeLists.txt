@@ -41,7 +41,7 @@ target_include_directories(hyacin
          $<INSTALL_INTERFACE:include>)
 target_link_libraries(hyacin
   PRIVATE Hyacin::IntBLAS
-  PUBLIC CUDA::cudart CUDA::cublas CUDA::cusolver)
+  PUBLIC CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::cusolver)
 set_property(TARGET hyacin APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
 
 if(USE_NCCL)

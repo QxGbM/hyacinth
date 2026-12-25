@@ -1,21 +1,8 @@
 #include "i8_cute.cuh"
 #include "i8_plan.hpp"
+#include "lt_gemm.hpp"
 
 namespace hyacin::intblas {
-static cublasStatus_t gemm(const Handle *h, int m, int n, int k,
-                           const int8_t *a, int lda, int64_t sa, const int8_t *b, int ldb, int64_t sb,
-                           int32_t *c, int ldc, int64_t sc, int batches) {
-  const int one = 1, zero = 0;
-  if (batches == 1) {
-    return cublasGemmEx(h->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one,
-        a, CUDA_R_8I, lda, b, CUDA_R_8I, ldb, &zero, c, CUDA_R_32I, ldc,
-        CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
-  }
-  return cublasGemmStridedBatchedEx(h->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one,
-      a, CUDA_R_8I, lda, sa, b, CUDA_R_8I, ldb, sb, &zero, c, CUDA_R_32I, ldc, sc,
-      batches, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
-}
-
 template <class Input, class Output>
 static cublasStatus_t small_gemm(const Handle *h, int m, int n, int k, Input a, int lda, int64_t sa,
                                  Input b, int ldb, int64_t sb, Output c, int ldc, int64_t sc,
@@ -47,7 +34,10 @@ extern "C" cublasStatus_t hyacin_intblas_i8_i32_gemm(
   if (status != CUBLAS_STATUS_SUCCESS) return status;
   if (plan.splits)
     return small_gemm(h, m, n, k, a, lda, sa, b, ldb, sb, c, ldc, sc, batches, plan, 0);
-  return gemm(h, m, n, k, a, lda, sa, b, ldb, sb, c, ldc, sc, batches);
+  LtGemm lt;
+  status = lt.select(h, m, n, k, lda, ldb, ldc, batches, CUBLASLT_BATCH_MODE_STRIDED, 128, sa, sb, sc);
+  if (status != CUBLAS_STATUS_SUCCESS) return status;
+  return lt.submit(h, a, b, c, 0);
 }
 
 extern "C" cublasStatus_t hyacin_intblas_i8_i32_gemm_batched(
@@ -62,8 +52,9 @@ extern "C" cublasStatus_t hyacin_intblas_i8_i32_gemm_batched(
   if (status != CUBLAS_STATUS_SUCCESS) return status;
   if (plan.splits)
     return small_gemm(h, m, n, k, a, lda, 0, b, ldb, 0, c, ldc, 0, batches, plan, beta);
-  const int one = 1;
-  return cublasGemmBatchedEx(h->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, CUDA_R_8I, lda,
-      b, CUDA_R_8I, ldb, &beta, reinterpret_cast<void *const *>(c), CUDA_R_32I, ldc, batches,
-      CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
+  LtGemm lt;
+  status = lt.select(h, m, n, k, lda, ldb, ldc, batches, CUBLASLT_BATCH_MODE_POINTER_ARRAY, 16);
+  if (status != CUBLAS_STATUS_SUCCESS) return status;
+  // Lt writes through the device pointers and leaves the pointer array intact.
+  return lt.submit(h, a, b, const_cast<int32_t **>(c), beta);
 }

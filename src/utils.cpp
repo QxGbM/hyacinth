@@ -47,6 +47,7 @@ constexpr uint32_t HANDLE_OWNS_CUSOLVER = 0x2;
 constexpr uint32_t HANDLE_OWNS_MEMPOOL = 0x4;
 constexpr uint32_t HANDLE_OWNS_PINNED_WORK = 0x8;
 constexpr uint32_t HANDLE_OWNS_TIMER = 0x10;
+constexpr uint32_t HANDLE_OWNS_CUBLASLT = 0x20;
 
 template <class T> static inline bool handle_is_null(const T& handle) {
   const unsigned char* bytes = reinterpret_cast<const unsigned char*>(&handle);
@@ -73,6 +74,8 @@ extern "C" void hyacinCreate(hyacinHandle_t* handle) {
 
   if (handle_is_null(handle->cublasHandle))
   { CUBLAS_CHECK(cublasCreate(&handle->cublasHandle)); CUBLAS_CHECK(cublasSetStream(handle->cublasHandle, handle->cudaStream)); handle->HandleOwnedResource |= HANDLE_OWNS_CUBLAS; }
+  if (handle_is_null(handle->cublasLtHandle))
+  { CUBLAS_CHECK(cublasLtCreate(&handle->cublasLtHandle)); handle->HandleOwnedResource |= HANDLE_OWNS_CUBLASLT; }
   if (handle_is_null(handle->cusolverHandle))
   { CUSOLVER_CHECK(cusolverDnCreate(&handle->cusolverHandle)); CUSOLVER_CHECK(cusolverDnSetStream(handle->cusolverHandle, handle->cudaStream)); handle->HandleOwnedResource |= HANDLE_OWNS_CUSOLVER; }
   if (handle_is_null(handle->mempool)) {
@@ -91,6 +94,7 @@ extern "C" void hyacinCreate(hyacinHandle_t* handle) {
 
 extern "C" void hyacinDestroy(hyacinHandle_t* handle) {
   CUDA_CHECK(cudaDeviceSynchronize());
+  if ((handle->HandleOwnedResource & HANDLE_OWNS_CUBLASLT) && (!handle_is_null(handle->cublasLtHandle))) { CUBLAS_CHECK(cublasLtDestroy(handle->cublasLtHandle)); }
   if ((handle->HandleOwnedResource & HANDLE_OWNS_CUBLAS) && (!handle_is_null(handle->cublasHandle))) { CUBLAS_CHECK(cublasDestroy(handle->cublasHandle)); }
   if ((handle->HandleOwnedResource & HANDLE_OWNS_CUSOLVER) && (!handle_is_null(handle->cusolverHandle))) { CUSOLVER_CHECK(cusolverDnDestroy(handle->cusolverHandle)); }
   if ((handle->HandleOwnedResource & HANDLE_OWNS_MEMPOOL) && (!handle_is_null(handle->mempool))) { CUDA_CHECK(cudaMemPoolDestroy(handle->mempool)); }

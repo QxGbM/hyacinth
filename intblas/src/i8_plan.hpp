@@ -30,7 +30,7 @@ inline int inner_parts(int tile, int jobs, int k, int sms) {
 }
 
 struct SmallGemmPlan {
-  int tile, splits; // Zero splits selects cuBLAS.
+  int tile, splits; // Zero splits selects cuBLASLt.
 };
 
 inline SmallGemmPlan small_gemm_plan(const hyacin_intblas_handle_t &h, int m, int n, int k, int batches) {
@@ -49,7 +49,7 @@ inline SmallGemmPlan small_gemm_plan(const hyacin_intblas_handle_t &h, int m, in
   if (tiles > sms / batches)
     return {};
   const int jobs = int(tiles) * batches;
-  // With many independent panels or a long reduction, prefer cuBLAS once
+  // With many independent panels or a long reduction, prefer cuBLASLt once
   // the 64-square grid already fills one wave.
   if (4 * jobs > sms) {
     if (m < 384 || n < 384 || k < 8192 || k > 49152)
@@ -74,7 +74,7 @@ inline SmallGemmPlan small_gemm_plan(const hyacin_intblas_handle_t &h, int m, in
 }
 
 // Public GEMM and SYRK use the same override. Never round a requested split
-// count or fall back to cuBLAS when the requested launch cannot run.
+// count or fall back to cuBLASLt when the requested launch cannot run.
 inline cublasStatus_t gemm_plan(const hyacin_intblas_handle_t &h, int m, int n, int k, int batches,
                                 int split_k, SmallGemmPlan &plan) {
   if (!split_k) {

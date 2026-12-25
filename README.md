@@ -19,7 +19,7 @@ can then form the compact left factor with a matrix multiplication.
 
 Hyacin builds [IntBLAS](intblas/README.md) alongside the main library.
 You need a C++17 compiler, CMake 3.18 or newer, and the CUDA Toolkit with
-cuBLAS and cuSOLVER. NCCL is optional and enabled by default.
+cuBLAS, cuBLASLt 12.9+ and cuSOLVER. NCCL is optional and enabled by default.
 
 CMake uses an installed `NvidiaCutlass` package when available. Otherwise
 it downloads the CUTLASS v4.9.0 headers from GitHub during configuration.
@@ -62,7 +62,7 @@ target_link_libraries(my_app PRIVATE Hyacin::hyacin)
 ```
 
 `Hyacin::hyacin` supplies the include paths and links the CUDA runtime, cuBLAS,
-cuSOLVER, and, when enabled, NCCL. A build without NCCL also exports the
+cuBLASLt, cuSOLVER, and, when enabled, NCCL. A build without NCCL also exports the
 `HYACIN_BUILD_NO_NCCL` definition to consumers of this target.
 
 ## Run the tests
@@ -200,16 +200,19 @@ Start with a zero-initialized handle. Select the GPU before calling
 `hyacinCreate`, and reuse the handle for successive fits on that GPU.
 
 With `hyacinHandle_t handle{}`, Hyacin uses the default CUDA stream. It creates
-the missing cuBLAS and cuSOLVER handles, memory pool, and pinned workspace.
+the missing cuBLAS, cuBLASLt and cuSOLVER handles, memory pool, and pinned workspace.
+Rebuild callers after upgrading because the addition of `cublasLtHandle`
+changes the size of `hyacinHandle_t`.
 
 To integrate with an existing application, supply its resources before creation:
 
 ```cpp
-// stream, blas, and solver already belong to the application.
-// Bind both library handles to stream before passing them to Hyacin.
+// stream, blas, lt, and solver already belong to the application.
+// Bind blas and solver to stream. Lt receives the stream per call.
 hyacinHandle_t handle{};
 handle.cudaStream = stream;
 handle.cublasHandle = blas;
+handle.cublasLtHandle = lt;
 handle.cusolverHandle = solver;
 hyacinCreate(&handle);
 
@@ -217,14 +220,14 @@ hyacinCreate(&handle);
 
 hyacinSync_TimerSegments(&handle, nullptr, 0);
 hyacinDestroy(&handle);
-// stream, blas, and solver remain valid and owned by the application.
+// stream, blas, lt, and solver remain valid and owned by the application.
 ```
 
 `hyacinCreate` preserves supplied resource handles and creates missing resources
-as needed. A stream supplied by the application remains application-owned;
-Hyacin does not create or destroy CUDA streams. A supplied memory pool is also
-borrowed. `hyacinDestroy` releases resources created by Hyacin and clears the
-handle; it leaves borrowed resources intact.
+as needed. The application owns any supplied CUDA stream, memory pool or
+library handle. Leave `cublasLtHandle` null to have Hyacin create an Lt
+handle independently of the classic cuBLAS handle. `hyacinDestroy` releases
+only resources created by Hyacin and clears the handle.
 
 Keep borrowed resources alive until all Hyacin work has completed and the handle
 has been destroyed. When supplying cuBLAS or cuSOLVER handles, configure them for

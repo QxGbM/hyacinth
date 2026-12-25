@@ -43,7 +43,7 @@ template <class T> T *alloc(size_t count) {
   return p;
 }
 
-static bool run(const hyacin_intblas_handle_t &handle, int m, int n, int k) {
+static bool run(const hyacin_intblas_handle_t &handle, cublasHandle_t blas, int m, int n, int k) {
   auto a = alloc<int8_t>(m * k), b = alloc<int8_t>(n * k);
   auto ah = alloc<Half>(m * k), bh = alloc<Half>(n * k);
   auto d = alloc<int32_t>(m * n);
@@ -67,7 +67,7 @@ static bool run(const hyacin_intblas_handle_t &handle, int m, int n, int k) {
   init(a, ah, m);
   init(b, bh, n);
   int one = 1, zero = 0;
-  check(cublasGemmEx(handle.blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, CUDA_R_8I, k, b, CUDA_R_8I, k, &zero,
+  check(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, CUDA_R_8I, k, b, CUDA_R_8I, k, &zero,
                      d, CUDA_R_32I, m, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
   std::vector<int32_t> ref(m * n), got(m * n);
   size_t bytes = ref.size() * sizeof(int32_t);
@@ -146,9 +146,12 @@ int main() {
   check(cudaGetDevice(&device));
   check(cudaDeviceGetDefaultMemPool(&pool, device));
   hyacin_intblas_handle_t h{};
-  check(hyacin_intblas_init(&h, blas, pool));
-  bool ok = run(h, 256, 384, 8192) && run(h, 128, 256, 65536) && run(h, 8192, 8192, 8192);
+  cublasLtHandle_t lt;
+  check(cublasLtCreate(&lt));
+  check(hyacin_intblas_init(&h, lt, nullptr, pool));
+  bool ok = run(h, blas, 256, 384, 8192) && run(h, blas, 128, 256, 65536) && run(h, blas, 8192, 8192, 8192);
   ok = check_wide(h, 128, 128, 0) && check_wide(h, 256, 256, 64) && check_wide(h, 4352, 256, 0) && ok;
+  check(cublasLtDestroy(lt));
   check(cublasDestroy(blas));
   return ok ? 0 : 1;
 }

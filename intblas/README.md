@@ -7,20 +7,19 @@ and tile choices stay private to the implementation.
 
 ## C interface
 
-Initialize once on the cuBLAS handle's device. Supply a non-null CUDA
-memory pool that the device can read and write. Hyacin supplies its own
-pool. A standalone application can use a private pool or obtain the
-device's default pool with `cudaDeviceGetDefaultMemPool`.
+Create a `cublasLtHandle_t` with `cublasLtCreate` and initialize IntBLAS on
+the stream's device. Pass the stream explicitly, using null for the default
+stream. Supply a non-null CUDA pool with read and write access on that device.
+Hyacin supplies its own pool. Standalone callers can use a private pool or
+`cudaDeviceGetDefaultMemPool`.
 
-IntBLAS borrows the cuBLAS handle, its stream and the pool. Keep cuBLAS
-in host pointer mode and keep the pool alive until all submitted work
-finishes. Reinitialize after changing the stream or to bind a different
-pool. A failed initialization leaves the previous binding intact. No
-IntBLAS teardown is needed.
+IntBLAS borrows all three resources. Keep them alive until work finishes.
+Reinitialize to change a binding. A failed initialization leaves the previous
+binding intact. No IntBLAS teardown is needed.
 
 ```c
 hyacin_intblas_handle_t h;
-cublasStatus_t status = hyacin_intblas_init(&h, blas, mempool);
+cublasStatus_t status = hyacin_intblas_init(&h, lt, stream, mempool);
 if (status != CUBLAS_STATUS_SUCCESS) return status;
 return hyacin_intblas_i8_i32_upper_syrk(
     &h, n, k, a_chunk, lda, stride_a, w, n, stride_w, batches);
@@ -85,19 +84,17 @@ inputs may repeat. Outputs must be disjoint from each other and from the
 inputs. Each array must have natural pointer alignment and each matrix
 must be aligned to 16 bytes. Keep the arrays and entries alive through
 stream completion. The host checks metadata without inspecting entries.
-This is independent of the cuBLAS handle's host scalar pointer mode.
+Alpha and beta are host scalars.
 
 Pointer GEMM uses multiples of 128 for K, lda and ldb and multiples of
 64 for N and ldc. M must be a multiple of 64 for INT8 and 128 for FP16.
 The standalone INT8 pointer and strided dispatchers share the small-grid rule below.
-Automatic selection can use `cublasGemmBatchedEx` for larger batches. The FP16
+Automatic selection can use cuBLASLt for larger batches. The FP16
 pointer implementation uses the 128 by 64 staged kernel, requires SM80+
 and limits N/64 and batch count to 65535.
 
-Rebuild all direct IntBLAS callers with the new header.
-The handle layout and initializer signature changed. Pass the pool once
-to `hyacin_intblas_init` and call `_upper_syrk` without a pool argument.
-The same initializer is required for GEMM-only callers.
+Rebuild all callers with the new public headers. The initializer now takes
+the Lt handle, stream and pool for both GEMM and upper SYRK.
 
 Upper SYRK requires 256-element alignment for N, K, leading dimensions
 and batch strides. For example, a caller with N = 384
@@ -137,7 +134,7 @@ the new header and append zero to retain automatic selection.
 
 | `split_k` | Behavior |
 | --- | --- |
-| 0 | Automatically choose cuBLAS or a CuTe tile and split count. |
+| 0 | Automatically choose cuBLASLt or a CuTe tile and split count. |
 | 1 | Run one CuTe CTA per output tile and batch, with a direct store. |
 | 2 through K/64 | Run exactly this many CTAs per output tile and batch. Accumulate with INT32 atomics. |
 
@@ -159,7 +156,7 @@ Negative requests and counts exceeding K/64 return
 `CUBLAS_STATUS_INVALID_VALUE`. Explicit launches require SM80+, K ≤ 130944,
 and at most 65535 each for `batches * split_k`, `M / tile`, and, when
 splitting, `N / 4` for the clear grid. Unsupported launches return
-`CUBLAS_STATUS_NOT_SUPPORTED` before writing output. SYRK passes its own
+`CUBLAS_STATUS_NOT_SUPPORTED` before writing output. CuTe SYRK passes its own
 inner split count through the same public pointer-batched call.
 
 ### Automatic selection
@@ -169,16 +166,18 @@ number of 128×128 output tiles across batches and the SM count. In
 RTX A5000 measurements, 64×64 usually wins for small outputs and
 short reductions. For longer K or more output tiles, 128×128 reduces
 repeated input loads. That path shares SYRK's
-wave-fill and split-cost model. The selector keeps cuBLAS for larger
+wave-fill and split-cost model. The selector keeps cuBLASLt for larger
 grids and shapes where extra splits did not consistently help on RTX A5000.
 
 When M or N is a multiple of 64 but not 128, pointer GEMM uses the
 64×64 rule. Use CuTe through K = 130944 for at most 16
 64×64 output tiles across batches through K = 8192 and eight above it.
 Use one partition through K = 2048, four below 8192 after that, and
-sixteen from 8192 onward. The cuBLAS paths use `cublasGemmEx` for one
-matrix, `cublasGemmStridedBatchedEx` for strided batches and
-`cublasGemmBatchedEx` for pointer batches.
+sixteen from 8192 onward. The [Lt path](src/lt_gemm.hpp) calls
+`cublasLtMatmul` with strided layouts for flat buffers and pointer-array
+layouts for device pointer batches. It requests one heuristic result with
+a 2 GiB workspace limit, then allocates only the requested bytes from the
+handle pool on the bound stream. No candidate timing occurs during dispatch.
 
 The CUTLASS `Sm80` tag selects the kernel implementation. The default
 build compiles it for each target and includes generic `compute_80` PTX
@@ -256,36 +255,48 @@ B2 = 2, K2 = 512         [ +512]      [ +512]         |
 ```
 
 The temporary output needs `J * B1 * tile_m * tile_n` INT32 values.
-For one outer slice only the pointer arrays are allocated.
+With a single outer slice the planner needs only pointer arrays.
+Any Lt workspace is additional and can share the same allocation.
 
 **Inner split-K** runs inside the CuTe INT8 GEMM kernel. It divides the
 reduction into 64-term stages, clears the destination for beta = 0
 and adds partial sums with INT32 atomics. With one inner slice the
 kernel writes its tile directly. This level needs no partial-tile buffer.
 
-On SM80 and newer, automatic INT8 plans budget parallelism across the
-two split levels. Small grids at short K use 64 by 64 CuTe GEMM tiles. The usual
-choice at moderate K is 128 by 128 CuTe GEMM. Both use one outer slice,
-and GEMM can subdivide K internally to fill waves. Extra internal slices
-use an output clear and atomic sums. The benchmark prints the requested
-inner count. A value of one runs a direct CuTe GEMM. Zero delegates to
-the standard pointer GEMM selector, including for explicit tile overrides.
+**Automatic INT8 upper SYRK** retains the CuTe rule on every SM80+ device.
+Short reductions with small grids use 64-square CuTe tiles. The usual choice
+at moderate K is 128-square CuTe. Both use one outer slice and can subdivide
+K internally to fill waves. Long reductions transition to the vendor path
+at a threshold that depends on the number of 128-square jobs and SM count.
 
-As the grid grows, the crossover to outer splitting moves to shorter K.
-For more than two SM waves of 128-square jobs the crossover is K = 45056.
-Long reductions retain the pool-backed planner, typically with 256-square
-tiles or a 256 by 128 rectangle near a full wave. When four equal
-256-square slices cover a wave, automatic INT8 plans cap those outer
-splits at four. FP16 uses the outer split planner alone.
+- **SM80 through SM89** retain outer splitting on the vendor path. The
+  planner typically uses 256-square tiles or a 256 by 128 rectangle near
+  a full wave. When four equal 256-square slices cover a wave, automatic
+  INT8 plans cap those outer splits at four.
+- **SM90 and newer** pass full K to cuBLASLt in a single pointer batch on
+  the vendor path. For logical tile side T and q = N / T there are
+  q(q + 1) / 2 jobs per panel. T is 128 below N = 1536 and 256 otherwise.
+  Lt chooses physical CTA dimensions and whether to partition K.
 
-The host scores up to 32 parts by logical wave fill, coverage of the SMs,
+**SM90 is a provisional IntBLAS dispatch cutoff.** Whether cuBLASLt starts
+using internal split-K for INT8 pointer batches at SM90 is unknown. For
+256 × 256 × 130816 with 468 jobs, cuBLASLt 13.8 selected one K partition
+on both RTX A5000s (SM86) and four on the RTX 5080 (SM120). We have
+not measured this case on Hopper (SM90).
+
+The benchmark reports `inner=cuBLASLt` for full-K Lt, a positive number
+for requested CuTe splits and zero for the standard pointer GEMM selector.
+Explicit benchmark tile and split overrides retain the original planner.
+FP16 uses the outer split planner on all supported architectures.
+
+For outer splitting the host scores up to 32 parts by logical wave fill, coverage of the SMs,
 cost of extra slices and a penalty for a second GEMM. These estimates
 were tuned on RTX A5000. The automatic split buffer is bounded by eight
 256-square INT32 tiles per SM, or 128 MiB on a 64-SM card.
 
 ## Build and test
 
-IntBLAS requires CMake 3.18 or newer and the CUDA Toolkit with cuBLAS.
+IntBLAS requires CMake 3.18 or newer and the CUDA Toolkit with cuBLAS and cuBLASLt 12.9+.
 Both the standalone and parent builds first look for an installed
 `NvidiaCutlass` package. If none is found, CMake uses `FetchContent` to
 download the [CUTLASS v4.9.0 release](https://github.com/NVIDIA/cutlass/releases/tag/v4.9.0)

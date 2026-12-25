@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cusolverDn.h>
 
 #ifndef HYACIN_BUILD_NO_NCCL
@@ -44,6 +45,7 @@ typedef struct {
   uint32_t HandleOwnedResource;
   cudaStream_t cudaStream;
   cublasHandle_t cublasHandle;
+  cublasLtHandle_t cublasLtHandle; /* Optional. Hyacin owns it only when created by hyacinCreate. */
   cusolverDnHandle_t cusolverHandle;
   cudaMemPool_t mempool;
   void* pinnedWorkspace, *timer, *logger;

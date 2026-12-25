@@ -87,20 +87,20 @@ static void check_diagonal_tiles(const hyacin_intblas_handle_t *h) {
 
 int main(void) {
   cudaStream_t stream;
-  cublasHandle_t blas;
+  cublasLtHandle_t lt;
   hyacin_intblas_handle_t h;
   CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  BLAS(cublasCreate(&blas));
-  BLAS(cublasSetStream(blas, stream));
+  BLAS(cublasLtCreate(&lt));
   cudaMemPool_t pool;
   int device;
   struct cudaDeviceProp prop;
   CUDA(cudaGetDevice(&device));
   CUDA(cudaGetDeviceProperties(&prop, device));
   CUDA(cudaDeviceGetDefaultMemPool(&pool, device));
-  BLAS(hyacin_intblas_init(&h, blas, pool));
-  CHECK(h.device_id == device && h.stream == stream && h.blas == blas && h.mempool == pool);
-  CHECK(hyacin_intblas_init(&h, blas, NULL) == CUBLAS_STATUS_INVALID_VALUE);
+  BLAS(hyacin_intblas_init(&h, lt, stream, pool));
+  CHECK(h.device_id == device && h.stream == stream && h.lt == lt && h.mempool == pool);
+  CHECK(hyacin_intblas_init(&h, NULL, stream, pool) == CUBLAS_STATUS_INVALID_VALUE);
+  CHECK(hyacin_intblas_init(&h, lt, stream, NULL) == CUBLAS_STATUS_INVALID_VALUE);
   CHECK(h.mempool == pool && h.stream == stream);
   CHECK(h.sm_count == prop.multiProcessorCount && h.sm_version == 10 * prop.major + prop.minor);
 
@@ -177,14 +177,12 @@ int main(void) {
         == CUBLAS_STATUS_NOT_SUPPORTED);
   CHECK(hyacin_intblas_f16_i32_gemm(&h, N, N, K, x, LD, SA, x + 32, LD, 0, c, LDC, SC, B)
         == CUBLAS_STATUS_NOT_SUPPORTED);
-  BLAS(cublasSetStream(blas, NULL));
-  CHECK(hyacin_intblas_i8_i32_upper_syrk(&h, N, K, a, LD, SA, c, LDC, SC, B) == CUBLAS_STATUS_INVALID_VALUE);
-  BLAS(hyacin_intblas_init(&h, blas, pool));
+  BLAS(hyacin_intblas_init(&h, lt, NULL, pool));
   CHECK(h.stream == NULL && h.mempool == pool);
   CUDA(cudaFree(c));
   CUDA(cudaFree(x));
   CUDA(cudaFree(a));
-  BLAS(cublasDestroy(blas));
+  BLAS(cublasLtDestroy(lt));
   CUDA(cudaStreamDestroy(stream));
   return 0;
 }

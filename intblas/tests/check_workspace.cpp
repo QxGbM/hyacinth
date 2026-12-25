@@ -36,11 +36,10 @@ static void check_int8_plan() {
 int main() {
   check_int8_plan();
   cudaStream_t stream;
-  cublasHandle_t blas;
+  cublasLtHandle_t lt;
   hyacin_intblas_handle_t h{};
   CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  BLAS(cublasCreate(&blas));
-  BLAS(cublasSetStream(blas, stream));
+  BLAS(cublasLtCreate(&lt));
 
   cudaMemPoolProps props{};
   props.allocType = cudaMemAllocationTypePinned;
@@ -48,7 +47,7 @@ int main() {
   CUDA(cudaGetDevice(&props.location.id));
   cudaMemPool_t pool;
   CUDA(cudaMemPoolCreate(&pool, &props));
-  BLAS(hyacin_intblas_init(&h, blas, pool));
+  BLAS(hyacin_intblas_init(&h, lt, stream, pool));
   CHECK(h.mempool == pool);
   constexpr int n = 1024, k = 3328, batches = 4, sa = k * n, sc = n * n;
   int8_t *a;
@@ -84,7 +83,7 @@ int main() {
   uint64_t peak = 0;
   CUDA(cudaMemPoolSetAttribute(first, cudaMemPoolAttrUsedMemHigh, &peak));
   CUDA(cudaMemPoolCreate(&pool, &props));
-  BLAS(hyacin_intblas_init(&h, blas, pool));
+  BLAS(hyacin_intblas_init(&h, lt, stream, pool));
   measure(0);
   CUDA(cudaMemPoolGetAttribute(first, cudaMemPoolAttrUsedMemHigh, &peak));
   CHECK(peak == 0);
@@ -92,6 +91,6 @@ int main() {
   CUDA(cudaFree(c));
   CUDA(cudaFree(a));
   CUDA(cudaMemPoolDestroy(pool));
-  BLAS(cublasDestroy(blas));
+  BLAS(cublasLtDestroy(lt));
   CUDA(cudaStreamDestroy(stream));
 }

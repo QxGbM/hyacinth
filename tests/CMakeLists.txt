@@ -1,7 +1,7 @@
 add_executable(hyacin_checks hyacin_checks.cpp)
 target_link_libraries(hyacin_checks PRIVATE hyacin)
 
-set(checks projection fit shared_energy gram_segments gram_selector)
+set(checks projection fit shared_energy gram_segments gram_selector lt_ownership)
 if(USE_NCCL)
   find_package(Threads REQUIRED)
   target_link_libraries(hyacin_checks PRIVATE Threads::Threads)

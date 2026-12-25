@@ -12,7 +12,7 @@ add_test(NAME intblas.c_api COMMAND check_api)
 
 add_executable(check_f16i32_gemm check_f16i32_gemm.cu)
 intblas_cuda_target(check_f16i32_gemm)
-target_link_libraries(check_f16i32_gemm PRIVATE Hyacin::IntBLAS)
+target_link_libraries(check_f16i32_gemm PRIVATE Hyacin::IntBLAS CUDA::cublas)
 add_test(NAME intblas.f16i32_gemm COMMAND check_f16i32_gemm)
 
 # Unequal outer groups exercise both GEMM calls and beta=1 reuse.
@@ -26,7 +26,7 @@ set_tests_properties(intblas.syrk_split intblas.workspace intblas.c_api intblas.
 add_executable(check_pointer_syrk check_pointer_syrk.cpp)
 hyacin_enable_warnings(check_pointer_syrk)
 target_include_directories(check_pointer_syrk PRIVATE ../src)
-target_link_libraries(check_pointer_syrk PRIVATE Hyacin::IntBLAS)
+target_link_libraries(check_pointer_syrk PRIVATE Hyacin::IntBLAS CUDA::cublas)
 add_test(NAME intblas.pointer_syrk COMMAND check_pointer_syrk)
 set_tests_properties(intblas.pointer_syrk PROPERTIES RESOURCE_LOCK intblas_gpu)
 

@@ -155,13 +155,41 @@ void compare_gram_segments(hyacinHandle_t& h, int m) {
   for (char algorithm : {'L', 'C'}) {
     h.GramMatrixAlgorithm = algorithm;
     gram(0, m);
+    check(cudaStreamSynchronize(h.cudaStream));
     check(cudaMemcpy(whole.data(), result.data, words * sizeof(uint64_t), cudaMemcpyDeviceToHost));
     gram(0, block);
     for (int offset = block; offset < m; offset += 65536)
       gram(offset, std::min(65536, m - offset));
+    check(cudaStreamSynchronize(h.cudaStream));
     check(cudaMemcpy(split.data(), result.data, words * sizeof(uint64_t), cudaMemcpyDeviceToHost));
     require(whole == split, "Gram output changed with the K partition");
   }
+}
+
+void check_lt_ownership() {
+  hyacinHandle_t owned{};
+  hyacinCreate(&owned);
+  require(owned.cublasLtHandle != nullptr, "Missing default Lt handle");
+  const auto flags = owned.HandleOwnedResource;
+  hyacinDestroy(&owned);
+  require(!owned.cublasLtHandle && !owned.HandleOwnedResource, "Hyacin teardown left stale resources");
+
+  cudaStream_t stream;
+  check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  cublasLtHandle_t lt;
+  require(cublasLtCreate(&lt) == CUBLAS_STATUS_SUCCESS, "Lt creation failed");
+  for (int pass = 0; pass < 2; ++pass) {
+    hyacinHandle_t borrowed{};
+    borrowed.cudaStream = stream;
+    borrowed.cublasLtHandle = lt;
+    hyacinCreate(&borrowed);
+    require(borrowed.cublasLtHandle == lt && borrowed.cudaStream == stream, "Replaced borrowed Lt or stream");
+    require((flags & ~borrowed.HandleOwnedResource) != 0, "Borrowed Lt marked owned");
+    compare_gram_segments(borrowed, 130817);
+    hyacinDestroy(&borrowed);
+  }
+  require(cublasLtDestroy(lt) == CUBLAS_STATUS_SUCCESS, "Borrowed Lt handle was destroyed");
+  check(cudaStreamDestroy(stream));
 }
 
 void check_gram_segments() {
@@ -433,6 +461,8 @@ int main(int argc, char** argv) {
   check(status);
   if (name == "gram_selector") {
     check_gram_selector();
+  } else if (name == "lt_ownership") {
+    check_lt_ownership();
   } else if (name == "gram_segments") {
     check_gram_segments();
   } else if (name == "projection") {

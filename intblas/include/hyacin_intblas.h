@@ -1,15 +1,15 @@
 #pragma once
 
 #include <stdint.h>
-#include <cublas_v2.h>
+#include <cublasLt.h>
 
 /* Borrowed resources, no destroy required. Treat fields as read-only.
- * Initialize on the cuBLAS device with a non-null pool accessible for
- * reads and writes by that device. Keep the pool alive through stream
- * completion. Reinitialize when changing the pool or cuBLAS stream.
- * Keep cuBLAS in host pointer mode and valid through submission. */
+ * Initialize on the stream's device with a non-null pool accessible for
+ * reads and writes by that device. A null stream selects the default stream.
+ * Keep the resources alive through stream completion. Reinitialize when
+ * changing the cuBLASLt handle, stream or pool. */
 typedef struct {
-  cublasHandle_t blas;
+  cublasLtHandle_t lt;
   cudaStream_t stream;
   cudaMemPool_t mempool;
   int32_t device_id;
@@ -21,8 +21,8 @@ typedef struct {
 extern "C" {
 #endif
 
-cublasStatus_t hyacin_intblas_init(hyacin_intblas_handle_t *handle, cublasHandle_t blas,
-                                   cudaMemPool_t mempool);
+cublasStatus_t hyacin_intblas_init(hyacin_intblas_handle_t *handle, cublasLtHandle_t lt,
+                                   cudaStream_t stream, cudaMemPool_t mempool);
 
 /* Column-major device buffers, positive dimensions and batch_count.
  * Matrix pointers must be 128-byte aligned. For strided GEMM, dimensions, leading
@@ -36,7 +36,7 @@ cublasStatus_t hyacin_intblas_init(hyacin_intblas_handle_t *handle, cublasHandle
  * Bound all partial and final sums to signed INT32. Success means submitted
  * on handle->stream. Keep device buffers alive through stream completion. */
 /* Both INT8 GEMM layouts take split_k. Zero selects automatically (including
- * cuBLAS). A positive value forces exactly that many nonempty partitions of
+ * cuBLASLt). A positive value forces exactly that many nonempty partitions of
  * the K/64 stages on SM80+, including one for a direct write. See the README
  * for launch limits. FP16 GEMM does not take a split request. */
 cublasStatus_t hyacin_intblas_i8_i32_gemm(

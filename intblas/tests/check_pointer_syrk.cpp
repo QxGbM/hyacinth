@@ -1,4 +1,5 @@
 #include "pointer_syrk.hpp"
+#include <cublas_v2.h>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -49,17 +50,28 @@ int main() {
   CHECK(cublasCreate(&blas));
   CHECK(cublasSetStream(blas, stream));
   hyacin_intblas_handle_t h{};
-  CHECK(hyacin_intblas_init(&h, blas, pool));
+  cublasLtHandle_t lt;
+  CHECK(cublasLtCreate(&lt));
+  CHECK(hyacin_intblas_init(&h, lt, stream, pool));
   hyacin_intblas_handle_t model{};
   model.sm_count = 64;
   for (int version : {80, 86, 89, 90, 100, 103, 120, 121}) {
     model.sm_version = version;
     const auto short_k = int8_pointer_plan(model, 256, 4096, 1);
-    CHECK(short_k.outer.m != 64 || short_k.outer.split() || short_k.inner_splits <= 1);
+    CHECK(short_k.use_lt || short_k.outer.m != 64 || short_k.outer.split() || short_k.inner_splits <= 1);
     const auto mid_k = int8_pointer_plan(model, 512, 32768, 2);
-    CHECK(mid_k.outer.m != 128 || mid_k.outer.split() || mid_k.inner_splits != 3);
+    CHECK(mid_k.use_lt || mid_k.outer.m != 128 || mid_k.outer.split() || mid_k.inner_splits != 3);
     const auto long_k = int8_pointer_plan(model, 1024, 98304, 4);
-    CHECK(long_k.outer.m != 256 || !long_k.outer.split() || long_k.inner_splits);
+    CHECK(long_k.inner_splits || long_k.use_lt != (version >= 90));
+    if (version < 90)
+      CHECK(long_k.outer.m != 256 || !long_k.outer.split());
+    else {
+      CHECK(long_k.outer.m != 128 || long_k.outer.split() || long_k.outer.k1 != 98304);
+      const auto large = int8_pointer_plan(model, 2048, 130816, 13);
+      CHECK(!large.use_lt || large.outer.m != 256 || large.outer.tiles != 36 ||
+            large.outer.split() || large.outer.k1 != 130816);
+    }
+    CHECK(int8_pointer_plan(model, 512, 32768, 2, 128, 128, 4).use_lt);
     CHECK(int8_pointer_plan(model, 512, 32768, 2, 128, 128, 4).inner_splits);
     CHECK(int8_pointer_plan(model, 512, 32768, 2, 128, 128, 4).outer.b1 != 4);
     CHECK(int8_pointer_plan(model, 256, 32768, 22000).inner_splits);
@@ -70,6 +82,7 @@ int main() {
         const auto plan = int8_pointer_plan(model, width, k, panels);
         const auto &p = plan.outer;
         CHECK(!p.tiles || p.b1 * p.k1 + p.b2 * p.k2 != k);
+        CHECK(p.split() || plan.use_lt == bool(plan.inner_splits));
         if (plan.inner_splits)
           CHECK(p.split() || p.m != p.n || p.m > 128 || plan.inner_splits > k / 64 ||
                 plan.inner_splits * p.tiles * panels > 65535);
@@ -150,12 +163,14 @@ int main() {
   run(512, 2816, 2, 1, 5, true); // B1=4 shorter, B2=1 longer
   run(256, 768, 1, 1, 2, true);  // B1=B2=1
   run(256, 4096, 1, 1, 0, false);
+  run(1536, 65536, 2, 0, 0, false); // broadcast at the large-tile boundary
   run(512, 33024, 2, 2, 0, false);
   run(512, 98304, 4, 1, 0, false);
   run(256, 130816, 1, 1, 0, false);
   run(256, 65536, 2, 1, 0, false);
   run(1024, 1024, 13, 1, 0, false);
   std::printf("%d exact upper-triangle and guard checks passed\n", cases);
+  CHECK(cublasLtDestroy(lt));
   CHECK(cublasDestroy(blas));
   CHECK(cudaMemPoolDestroy(pool));
   CHECK(cudaStreamDestroy(stream));

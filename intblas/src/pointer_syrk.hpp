@@ -109,23 +109,31 @@ inline PointerPlan pointer_plan(int width, int k, int panels, int sms, int m = 0
 
 struct Int8PointerPlan {
   PointerPlan outer;
-  int inner_splits = 0; // Zero leaves the standalone pointer GEMM selector in control.
+  int inner_splits = 0; // Requested CuTe splits, zero for automatic GEMM or Lt.
+  bool use_lt = false;
 };
 
 inline Int8PointerPlan int8_pointer_plan(const hyacin_intblas_handle_t &h, int width, int k, int panels,
                                          int m = 0, int n = 0, int parts = 0) {
-  const auto base = pointer_plan(width, k, panels, h.sm_count, m, n, parts);
+  const bool full_k = h.sm_version >= 90 && !m && !n && !parts;
+  // Do not score outer partitions on SM90+. A positive inner split
+  // request below still selects the same CuTe kernel on every SM.
+  const int side = width < 1536 ? 128 : 256;
+  const auto base = full_k ? pointer_plan(width, k, panels, h.sm_count, side, side, 1)
+                           : pointer_plan(width, k, panels, h.sm_count, m, n, parts);
   if (!base.tiles || m || n || parts)
     return {base};
   const int sms = h.sm_count;
   const int64_t tiles = pointer_tiles(width, 128, 128);
   if (tiles > 65535 / panels)
-    return {base};
+    return {base, 0, full_k};
   const int jobs = int(tiles) * panels;
-  // At long K the larger cuBLAS batches amortize setup and reduction.
+  // At long K delegate the batch to Lt, with outer slices on SM80-89.
   // Keep smaller grids in GEMM when there are too few 256-square jobs.
   if ((k >= 45056 && jobs > 2 * sms) || (k >= 57344 && jobs > sms) ||
       (k >= 90112 && 2 * jobs >= sms) || (k >= 122880 && 4 * jobs >= sms)) {
+    if (full_k)
+      return {base, 0, true};
     // For equal lengths, four slices already cover at least one wave
     // here. Extra slices increased reduction traffic on the A5000.
     if (base.m == 256 && base.n == 256 && base.tiles * panels * 4 >= sms &&

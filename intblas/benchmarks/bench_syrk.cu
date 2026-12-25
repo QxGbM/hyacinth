@@ -74,7 +74,9 @@ int main(int argc, char **argv) try {
   cudaMemPool_t pool;
   check(cudaMemPoolCreate(&pool, &props));
   hyacin_intblas_handle_t h{};
-  check(hyacin_intblas_init(&h, p.handle, pool));
+  cublasLtHandle_t lt;
+  check(cublasLtCreate(&lt));
+  check(hyacin_intblas_init(&h, lt, nullptr, pool));
   const int tm = pointer_override ? std::stoi(argv[5]) : 0;
   const int tn = pointer_override ? std::stoi(argv[6]) : 0;
   const int parts = pointer_override ? std::stoi(argv[7]) : 0;
@@ -113,8 +115,8 @@ int main(int argc, char **argv) try {
   void *warm = nullptr;
   check(cudaMallocFromPoolAsync(&warm, 256ULL << 20, pool, h.stream));
   check(cudaFreeAsync(warm, h.stream));
-  std::printf("Pointer tile=%dx%d jobs=%d K=%d*%d+%d*%d inner=%d\n", plan.m, plan.n, plan.tiles * batches,
-              plan.b1, plan.k1, plan.b2, plan.k2, joint.inner_splits);
+  std::printf("Pointer tile=%dx%d jobs=%d K=%d*%d+%d*%d inner=%s\n", plan.m, plan.n, plan.tiles * batches,
+              plan.b1, plan.k1, plan.b2, plan.k2, joint.use_lt ? "cuBLASLt" : std::to_string(joint.inner_splits).c_str());
   std::vector<Method> methods{{"cuBLAS-512", [&] { p.blocked(); }, blocked}};
   methods.push_back({pointer_override ? "IntBLAS-forced" : "IntBLAS-auto", [&] {
     if (pointer_override)
@@ -183,6 +185,7 @@ int main(int argc, char **argv) try {
   check(cudaFree(p.ref));
   check(cudaFree(p.out));
   check(cudaMemPoolDestroy(pool));
+  check(cublasLtDestroy(lt));
   check(cublasDestroy(p.handle));
 } catch (const std::exception &e) {
   std::fprintf(stderr, "Invalid benchmark argument: %s\n", e.what());

@@ -225,7 +225,7 @@ template <class matrix_t> static inline void herk_dispatcher(const hyacinHandle_
   if ((M <= 0 || u < 0) && beta == 0) { CUDA_CHECK(cudaMemsetAsync(C, 0, uint64_t(N) * uint64_t(N + 1) * uint64_t(orderC) * elem, stream)); return; }
 
   hyacin_intblas_handle_t intblas{};
-  CUBLAS_CHECK(hyacin_intblas_init(&intblas, handle->cublasHandle, mempool));
+  CUBLAS_CHECK(hyacin_intblas_init(&intblas, handle->cublasLtHandle, stream, mempool));
   char alg = handle->GramMatrixAlgorithm;
   const auto [orderA, scan_u, algnM] = gram_algorithm(alg, M, u + Complex, Complex, handle->TCGemmTargetK, handle->StrideBatchPerfPenalty);
   const int32_t algnN = (N + alignmentN) & ~alignmentN;
@@ -253,7 +253,7 @@ template <class matrix_t> static inline void herk_batch_dispatcher(const hyacinH
   constexpr int32_t Complex = int32_t(std::is_same_v<matrix_t, cuDoubleComplex> || std::is_same_v<matrix_t, cuComplex> || std::is_same_v<matrix_t, __half2>);
   cudaStream_t stream = handle->cudaStream; cudaMemPool_t mempool = handle->mempool;
   hyacin_intblas_handle_t intblas{};
-  CUBLAS_CHECK(hyacin_intblas_init(&intblas, handle->cublasHandle, mempool));
+  CUBLAS_CHECK(hyacin_intblas_init(&intblas, handle->cublasLtHandle, stream, mempool));
   int32_t* segU = nullptr; CUDA_CHECK(cudaMallocFromPoolAsync((void**)&segU, uint64_t(sizeof(int32_t)) * uint64_t(batches), mempool, stream));
   internal::int8::vector_range(stream, batches, N, u + Complex, vexp, segU); 
 

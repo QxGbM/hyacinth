@@ -39,12 +39,12 @@ target_include_directories(hyacin-intblas
   PRIVATE src
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>)
-target_link_libraries(hyacin-intblas PUBLIC CUDA::cublas CUDA::cudart)
+target_link_libraries(hyacin-intblas PUBLIC CUDA::cublasLt CUDA::cudart)
 
 add_executable(bench_syrk benchmarks/bench_syrk.cu)
 hyacin_enable_warnings(bench_syrk)
 target_include_directories(bench_syrk PRIVATE src)
-target_link_libraries(bench_syrk PRIVATE Hyacin::IntBLAS)
+target_link_libraries(bench_syrk PRIVATE Hyacin::IntBLAS CUDA::cublas)
 
 if(BUILD_TESTING)
   add_subdirectory(tests)
